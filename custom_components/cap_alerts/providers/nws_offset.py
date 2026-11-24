@@ -21,7 +21,12 @@ drawn, so the size of the request says nothing about the draw.
 **The hold.** An offset stays in force until the position is more than the
 hold distance from the point where it was drawn. The hold distance is the
 hysteresis: a percentage of the radius. A fixed location has a hold of zero
-and one offset for good.
+and one offset for good. A tracker is given a minimum hold, because a phone
+lying still reports positions tens of metres apart: with a hold shorter than
+that drift each report would leave the record and draw again for the same
+place. The hold has no part in which alerts are shown. Those are placed
+against the true position on every poll, so a long hold cannot widen what a
+small radius lets through.
 
 **Lock records.** A fresh draw each time a place is revisited would give the
 place away: it must lie where all the rings overlap, and in simulation fifty
@@ -65,6 +70,12 @@ OFFSET_LOW_PCT: Final = 15.0
 OFFSET_HIGH_PCT: Final = 35.0
 OFFSET_LOW_FLOOR_KM: Final = 15.0 * MILE_KM
 OFFSET_HIGH_FLOOR_KM: Final = OFFSET_LOW_FLOOR_KM * OFFSET_HIGH_PCT / OFFSET_LOW_PCT
+
+# The shortest hold a tracker should be given, whatever its hysteresis: 8 km,
+# about 5 miles. It is well clear of the drift of a phone's reported position,
+# and in simulation a hold of 1.6 km gave away more of a route than one of
+# 8 km. The caller passes it as ``min_hold_km``; a fixed location passes none.
+TRACKER_MIN_HOLD_KM: Final = 8.0
 
 # Positions are kept to five decimal places (about a metre) and distances to
 # ten metres, rounded when a record is made, so that a record read back from
@@ -253,16 +264,26 @@ class LockStore:
         radius_km: float,
         hysteresis_pct: float,
         today: int,
+        min_hold_km: float = 0.0,
     ) -> LockRecord:
         """The record in force for a position, taking up or making one if needed.
 
         ``today`` is a day number, any that rises by one a day; it only orders
-        records by when they were last used. Raises ``ValueError`` for a
-        position, radius, percentage or day that is not a usable number.
+        records by when they were last used. ``min_hold_km`` is the shortest
+        hold a record made now may have: ``TRACKER_MIN_HOLD_KM`` for a
+        tracker, nothing for a fixed location. Raises ``ValueError`` for a
+        position, radius, percentage, minimum or day that is not a usable
+        number.
         """
         lat = _checked(lat, -90.0, 90.0, "lat")
         lon = _checked(lon, -180.0, 180.0, "lon")
-        hold = hold_km(radius_km, hysteresis_pct)
+        # No longer than the longest hold a record at the smallest offset
+        # limit may have, or the record made would be refused when read back.
+        longest = OFFSET_HIGH_FLOOR_KM * 100.0 / OFFSET_HIGH_PCT
+        hold = max(
+            hold_km(radius_km, hysteresis_pct),
+            _checked(min_hold_km, 0.0, longest, "min_hold_km"),
+        )
         day = int(_checked(today, 0, _MAX_DAY, "today"))
         if day != today:
             raise ValueError(f"today must be a whole number, not {today!r}")

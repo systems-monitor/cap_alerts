@@ -35,6 +35,7 @@ from custom_components.cap_alerts.providers.nws_offset import (
     OFFSET_HIGH_FLOOR_KM,
     OFFSET_LOW_FLOOR_KM,
     SLACK_KM,
+    TRACKER_MIN_HOLD_KM,
     LockRecord,
     LockStore,
     displaced,
@@ -336,6 +337,53 @@ def test_a_fixed_location_keeps_one_offset_whatever_the_radius_becomes():
     )  # the location was edited
 
 
+def test_a_tracker_s_hold_is_never_shorter_than_the_minimum():
+    """A phone lying still reports positions tens of metres apart. With 1% of
+    a 16 km radius the hold would be 160 m, each report would leave the record
+    and the same place would be drawn for again and again."""
+    assert TRACKER_MIN_HOLD_KM == 8.0
+    drifting = [displaced(*BATTERY, 0.2 * (i % 5), 73.0 * i) for i in range(40)]
+    bare = _store()
+    for lat, lon in drifting:
+        _at(bare, lat, lon, radius_km=16.0, hysteresis_pct=1.0)
+    assert len(bare) > 3  # drawn for the same place several times over
+    held = _store()
+    locks = {
+        _at(
+            held,
+            lat,
+            lon,
+            radius_km=16.0,
+            hysteresis_pct=1.0,
+            min_hold_km=TRACKER_MIN_HOLD_KM,
+        )
+        for lat, lon in drifting
+    }
+    assert len(held) == 1
+    (lock,) = locks
+    assert lock.hold_km == 8.0
+
+
+def test_the_minimum_does_not_shorten_a_longer_hold_and_enlarges_the_request():
+    long = _at(_store(), *BATTERY, min_hold_km=TRACKER_MIN_HOLD_KM)
+    assert long.hold_km == 50.0  # 50% of 100 km
+    short = _at(_store(), *BATTERY, radius_km=4.0, hysteresis_pct=50.0, min_hold_km=8.0)
+    assert short.hold_km == 8.0
+    assert short.request_radius_km(4.0) == pytest.approx(
+        4.0 + round(OFFSET_HIGH_FLOOR_KM, 2) + 8.0 + SLACK_KM
+    )
+
+
+@pytest.mark.parametrize("minimum", [-0.1, 161.0, float("nan"), "8", None, True])
+def test_a_minimum_hold_that_is_not_usable_is_refused(minimum):
+    """Above 160.9 km a record made at a small radius would not be accepted
+    back when the store is read."""
+    store = _store()
+    with pytest.raises(ValueError, match="min_hold_km"):
+        _at(store, *BATTERY, min_hold_km=minimum)
+    assert len(store) == 0
+
+
 def test_a_record_keeps_the_hold_it_was_made_with():
     """A change of radius or hysteresis applies to records made afterwards."""
     store = _store()
@@ -576,15 +624,19 @@ def test_a_stored_and_reloaded_store_gives_the_same_requests():
     lat=st.floats(-90.0, 90.0),
     lon=st.floats(-180.0, 180.0),
     seed=st.integers(0, 10_000),
+    minimum=st.one_of(st.just(0.0), st.just(8.0), st.floats(0.0, 160.9)),
 )
 @settings(max_examples=400)
 def test_every_record_this_module_makes_is_one_it_accepts_back(
-    radius, pct, lat, lon, seed
+    radius, pct, lat, lon, seed, minimum
 ):
     """The loader refuses records that could not have been made. It must not
     refuse any that were."""
     store = _store(seed)
-    lock = _at(store, lat, lon, radius_km=radius, hysteresis_pct=pct)
+    lock = _at(
+        store, lat, lon, radius_km=radius, hysteresis_pct=pct, min_hold_km=minimum
+    )
+    assert lock.hold_km >= round(minimum, 2)
     loaded, problem = LockStore.from_dict(json.loads(json.dumps(store.as_dict())))
     assert problem is None
     assert len(loaded) == 1
