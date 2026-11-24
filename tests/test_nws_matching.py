@@ -23,14 +23,17 @@ zones sit 0.04 degrees apart: too wide for 556 m, closed by 2.2 km.
 
 from __future__ import annotations
 
+import inspect
 import json
 import random
+from pathlib import Path
 from typing import Any
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from custom_components.cap_alerts.providers import nws_matching
 from custom_components.cap_alerts.providers.nws_matching import (
     REQUEST_LIMIT,
     Placed,
@@ -513,6 +516,85 @@ def test_the_request_from_the_apparent_centre_names_every_zone_in_range(
     assert wanted <= asked
     counted = {code for _layer, code in matching_zones(lattice, true_lat, true_lon)}
     assert counted <= asked
+
+
+@pytest.mark.parametrize(
+    ("radius", "pct"),
+    [(160.9, 15.0), (100.0, 50.0), (16.0, 10.0), (1.0, 50.0), (0.0, 0.0)],
+)
+def test_on_a_drive_every_report_s_zones_are_in_the_request_in_force(
+    lattice, radius, pct
+):
+    """Battery Park to Philadelphia City Hall and back, a report every 0.4 to
+    1.3 km. The request changes only when the record in force does, and
+    between changes the position moves by up to the hold distance. At every
+    report the zones that decide its alerts must be in the request made when
+    the record was taken up, and what is placed must be what the true
+    position calls for."""
+    rnd = random.Random(7)
+    store = LockStore(rng=random.Random(8))
+    start, end = (40.7033, -74.0170), (39.9526, -75.1652)
+    reports = []
+    for a, b in ((start, end), (end, start)):
+        at = rnd.uniform(0.0, 0.6)
+        while at < 130.0:
+            share = at / 130.0
+            lat, lon = a[0] + (b[0] - a[0]) * share, a[1] + (b[1] - a[1]) * share
+            reports.append(
+                displaced(lat, lon, abs(rnd.gauss(0.0, 0.008)), rnd.uniform(0, 360))
+            )
+            at += rnd.uniform(0.4, 1.3)
+    lock = None
+    asked: set[str] = set()
+    changes = 0
+    for lat, lon in reports:
+        now = store.lock_for(
+            lat, lon, radius_km=radius, hysteresis_pct=pct, today=1, min_hold_km=8.0
+        )
+        if now != lock:
+            lock = now
+            changes += 1
+            asked = set(
+                request_codes(lattice, *lock.centre, lock.request_radius_km(radius))
+            )
+        counted = matching_zones(lattice, lat, lon)
+        near = nearby_zones(lattice, lat, lon, radius)
+        assert {code for _layer, code in counted} <= asked
+        assert {code for _layer, code in near} <= asked
+    assert 4 <= changes < len(reports) / 4
+    # One alert for every zone asked about, as the service would return them.
+    alerts = [
+        _zone_only(
+            code, f"{_ZONES_URL}/{'county' if code[2] == 'C' else 'forecast'}/{code}"
+        )
+        for code in sorted(asked)
+    ]
+    placed = {
+        where.feature["properties"]["id"]: where
+        for where in place_alerts(lattice, alerts, lat, lon, radius)
+    }
+    assert set(placed) == {code for _layer, code in counted | set(near)}
+    assert {code for code, where in placed.items() if where.here} == {
+        code for _layer, code in counted
+    }
+
+
+def test_the_request_cannot_be_given_the_true_position_by_accident():
+    """The list is a function of the centre and radius handed to it. It has
+    no other parameter, and this module does not import the one that knows
+    where the true position is."""
+    assert list(inspect.signature(request_codes).parameters) == [
+        "zones",
+        "lat",
+        "lon",
+        "radius_km",
+    ]
+    source = Path(nws_matching.__file__).read_text(encoding="utf-8")
+    imports = [
+        line for line in source.splitlines() if line.startswith(("from ", "import "))
+    ]
+    assert not any("nws_offset" in line for line in imports)
+    assert not any("homeassistant" in line for line in imports)
 
 
 @pytest.mark.parametrize(

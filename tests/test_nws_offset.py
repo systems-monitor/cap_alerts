@@ -27,6 +27,7 @@ from typing import Any
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, rule
 
 from custom_components.cap_alerts.providers import nws_offset
 from custom_components.cap_alerts.providers.nws_offset import (
@@ -513,6 +514,190 @@ def test_records_are_found_across_the_antimeridian_and_at_the_pole():
     edge = _at(store, 20.0, 180.0)
     _at(store, 10.0, 0.0)
     assert _at(store, 20.0, -180.0) == edge
+
+
+# ---------------------------------------------------------------------------
+# A journey made five times
+# ---------------------------------------------------------------------------
+
+_CITY_HALL = (39.9526, -75.1652)  # Philadelphia City Hall, 130 km from the Battery
+
+
+def _leg(
+    rnd: random.Random, start: tuple[float, float], end: tuple[float, float]
+) -> list[tuple[float, float]]:
+    """The positions a phone reports on one drive, then while parked at the end.
+
+    A report every 0.4 to 1.3 km, each a few metres off the line, starting at
+    a different moment on every drive, so no two drives report the same
+    positions. Parked, it drifts by up to 30 m.
+    """
+    length = haversine_km(*start, *end)
+    out = []
+    at = rnd.uniform(0.0, 0.6)
+    while at < length:
+        share = at / length
+        lat = start[0] + (end[0] - start[0]) * share
+        lon = start[1] + (end[1] - start[1]) * share
+        out.append(displaced(lat, lon, abs(rnd.gauss(0.0, 0.008)), rnd.uniform(0, 360)))
+        at += rnd.uniform(0.4, 1.3)
+    out += [
+        displaced(*end, rnd.uniform(0, 0.03), rnd.uniform(0, 360)) for _ in range(20)
+    ]
+    return out
+
+
+def _five_round_trips(store: LockStore, radius: float, pct: float, minimum: float):
+    """Drive Battery to City Hall and back five times.
+
+    Returns, for each round trip, the number of records afterwards, the
+    records in force on the way out in order, those on the way back, and the
+    record in force while parked at each end.
+    """
+    rnd = random.Random(42)
+    trips = []
+    for trip in range(5):
+        legs = []
+        for start, end in ((BATTERY, _CITY_HALL), (_CITY_HALL, BATTERY)):
+            seen: list[LockRecord] = []
+            for lat, lon in _leg(rnd, start, end):
+                lock = _at(
+                    store,
+                    lat,
+                    lon,
+                    day=DAY + trip,
+                    radius_km=radius,
+                    hysteresis_pct=pct,
+                    min_hold_km=minimum,
+                )
+                if not seen or seen[-1] != lock:
+                    seen.append(lock)
+            legs.append(seen)
+        trips.append((len(store), legs[0], legs[1], legs[0][-1], legs[1][-1]))
+    return trips
+
+
+_SETTINGS = [(160.9, 15.0), (100.0, 50.0), (16.0, 10.0), (5.0, 50.0)]
+
+
+@pytest.mark.parametrize(("radius", "pct"), _SETTINGS)
+def test_a_journey_repeated_draws_only_the_first_time(radius, pct):
+    """The reason the records exist, on something like a real drive: uneven
+    reports, GPS noise, a phone drifting where it is parked. After the first
+    round trip no record is made, each end is seen through one record every
+    time, and the way out is seen through the same records in the same order.
+
+    The way back is not held to one order. The record taken up when a hold is
+    left is the first made that reaches the position of that report, and the
+    report falls somewhere different on every drive."""
+    trips = _five_round_trips(_store(), radius, pct, TRACKER_MIN_HOLD_KM)
+    counts = [count for count, *_ in trips]
+    assert counts[0] > 1
+    assert counts == [counts[0]] * 5
+    made_on_the_first = set(trips[0][1]) | set(trips[0][2])
+    for _count, out, back, far_end, near_end in trips:
+        assert out == trips[0][1]
+        assert set(back) <= made_on_the_first
+        assert far_end == trips[0][3]
+        assert near_end == trips[0][4]
+        assert back[0] == out[-1]  # parked, then setting off: still the same record
+
+
+def test_the_same_journey_with_remembering_off_draws_on_every_trip():
+    """What the option costs: each end is seen through a new record, and so a
+    new apparent centre, on every one of the five trips."""
+    trips = _five_round_trips(_store(remember=False), 16.0, 10.0, TRACKER_MIN_HOLD_KM)
+    assert len({far_end for *_, far_end, _near in trips}) == 5
+    assert len({near_end for *_, near_end in trips}) == 5
+    assert all(count == 1 for count, *_ in trips)
+
+
+def test_the_minimum_hold_changes_the_request_far_less_often_on_a_journey():
+    """A 16 km radius at 10% holds for 1.6 km, about one report in two. The
+    8 km minimum changes the request a quarter as often."""
+    bare = _five_round_trips(_store(), 16.0, 10.0, 0.0)
+    held = _five_round_trips(_store(), 16.0, 10.0, TRACKER_MIN_HOLD_KM)
+    assert len(held[0][1]) * 3 < len(bare[0][1])
+    assert held[0][0] * 3 < bare[0][0]
+
+
+class _Travel(RuleBasedStateMachine):
+    """Any sequence of moves, jumps, changes of setting, days and restarts.
+
+    The store is small, so that records are dropped often. After every step
+    the record in force must reach the position and its request must cover
+    the radius; ground already covered must not be drawn for again; and what
+    is written out must read back to the same record."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.store = LockStore(rng=random.Random(9), max_records=5)
+        self.at = BATTERY
+        self.radius, self.pct, self.minimum, self.day = 16.0, 50.0, 0.0, DAY
+
+    def _poll(self) -> LockRecord:
+        before = _records(self.store)
+        reached = _reaching(before, *self.at)
+        lock = self.store.lock_for(
+            *self.at,
+            radius_km=self.radius,
+            hysteresis_pct=self.pct,
+            today=self.day,
+            min_hold_km=self.minimum,
+        )
+        after = _records(self.store)
+        assert len(after) <= 5
+        away = haversine_km(*self.at, lock.lat, lock.lon)
+        assert away <= lock.hold_km + SLACK_KM
+        to_centre = haversine_km(*self.at, *lock.centre)
+        assert to_centre + self.radius <= lock.request_radius_km(self.radius) + 1e-6
+        if reached:
+            assert [row[:6] for row in after] == [row[:6] for row in before]
+            assert [lock.lat, lock.lon] in [before[i][:2] for i in reached]
+        else:
+            assert [lock.lat, lock.lon] == after[-1][:2]
+        return lock
+
+    @rule(bearing=st.floats(0, 360), km=st.floats(0, 40))
+    def move(self, bearing: float, km: float) -> None:
+        lat, lon = displaced(*self.at, km, bearing)
+        self.at = (max(-90.0, min(90.0, lat)), lon)
+        self._poll()
+
+    @rule(lat=st.floats(-90, 90), lon=st.floats(-180, 180))
+    def jump(self, lat: float, lon: float) -> None:
+        self.at = (lat, lon)
+        self._poll()
+
+    @rule(
+        radius=st.sampled_from([0.0, 5.0, 16.0, 100.0, 400.0]),
+        pct=st.sampled_from([0.0, 10.0, 50.0, 100.0]),
+        minimum=st.sampled_from([0.0, TRACKER_MIN_HOLD_KM]),
+    )
+    def change_the_settings(self, radius: float, pct: float, minimum: float) -> None:
+        self.radius, self.pct, self.minimum = radius, pct, minimum
+        self._poll()
+
+    @rule(days=st.integers(-2, 40))
+    def another_day(self, days: int) -> None:
+        self.day = max(0, self.day + days)
+        self._poll()
+
+    @rule()
+    def restart(self) -> None:
+        lock = self._poll()
+        stored = json.loads(json.dumps(self.store.as_dict()))
+        self.store, problem = LockStore.from_dict(
+            stored, rng=random.Random(10), max_records=5
+        )
+        assert problem is None
+        assert self._poll() == lock
+
+
+_Travel.TestCase.settings = settings(
+    max_examples=60, stateful_step_count=40, deadline=None
+)
+test_any_sequence_of_travel_settings_and_restarts = _Travel.TestCase
 
 
 # ---------------------------------------------------------------------------
