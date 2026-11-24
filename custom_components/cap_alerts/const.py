@@ -96,6 +96,10 @@ CONF_GDACS_EVENT_TYPES = "gdacs_event_types"
 CONF_LOCAL_ZONES = "local_zones"
 CONF_RADIUS_KM = "radius_km"
 CONF_HYSTERESIS_PCT = "hysteresis_pct"
+# Whether a tracker's lock records are remembered beyond the one in force. On
+# by default: each record remembered is a place whose offset is not drawn
+# again. Off keeps the file and the memory used to one record.
+CONF_REMEMBER_LOCKS = "remember_locks"
 DEFAULT_RADIUS_KM = 100.0
 DEFAULT_HYSTERESIS_PCT = 50.0
 

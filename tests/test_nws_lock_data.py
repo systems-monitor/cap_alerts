@@ -18,7 +18,7 @@ import random
 import re
 import stat
 from collections.abc import Iterator
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -38,13 +38,14 @@ ENTRY = "entry1"
 _PLACES = [(35.0 + 0.9 * step, -100.0 + 1.3 * step) for step in range(12)]
 
 
-@pytest.fixture
-def path(hass, tmp_path) -> Iterator[Path]:
+@contextmanager
+def real_storage(hass, tmp_path: Path) -> Iterator[Path]:
     """Home Assistant's storage on a real disk, in a directory of the test's own.
 
-    The test harness keeps what ``Store`` writes in memory. This module reads
-    the file itself, so here ``Store`` writes and removes real files again,
-    through its own writer: atomic, and readable by the owner only.
+    The test harness keeps what ``Store`` writes in memory. The lock records
+    are read from the file itself, so here ``Store`` writes and removes real
+    files again, through its own writer: atomic, and readable by the owner
+    only. Undone on leaving, before the harness undoes its own stand-ins.
     """
 
     async def write(store: Store, data: dict[str, Any]) -> None:
@@ -56,12 +57,17 @@ def path(hass, tmp_path) -> Iterator[Path]:
 
     hass.config.config_dir = str(tmp_path)
     (tmp_path / ".storage").mkdir()
-    # Undone here, before the harness undoes its own stand-ins.
     with (
         patch.object(Store, "_async_write_data", write),
         patch.object(Store, "async_remove", remove),
     ):
-        yield tmp_path / ".storage" / f"cap_alerts.{ENTRY}.nws_locks"
+        yield tmp_path / ".storage"
+
+
+@pytest.fixture
+def path(hass, tmp_path) -> Iterator[Path]:
+    with real_storage(hass, tmp_path) as storage:
+        yield storage / f"cap_alerts.{ENTRY}.nws_locks"
 
 
 def _lock(locks: LockStore, place: tuple[float, float], day: int = 30):

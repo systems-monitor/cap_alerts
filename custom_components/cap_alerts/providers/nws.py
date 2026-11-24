@@ -101,11 +101,14 @@ class LocalZones:
     ``ProviderError`` when there is none to use. It is called on every poll,
     so a dataset replaced on disk is taken up without a restart. ``locks``
     holds the entry's lock records; keeping them between restarts is the
-    host's business.
+    host's business: ``after_lock``, when given, is called on the event loop
+    once each poll has its lock record, whether or not the poll then
+    succeeds, so that a record just made can be written down.
     """
 
     zones: Callable[[], Awaitable[ZoneSet]]
     locks: LockStore
+    after_lock: Callable[[], object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -647,10 +650,11 @@ class NWSProvider:
         Fails when there is no dataset. It never falls back to ``point=``:
         that would send the coordinates the mode exists to keep back.
         """
-        if self.local is None:
+        local = self.local
+        if local is None:
             raise ProviderError("NWS local mode: no zone data has been supplied")
-        zones = await self.local.zones()
-        locks = self.local.locks
+        zones = await local.zones()
+        locks = local.locks
         now = datetime.now(timezone.utc)
         today = now.toordinal()
         if self._limit_until is not None and now >= self._limit_until:
@@ -681,6 +685,8 @@ class NWSProvider:
             raise ProviderError(
                 "NWS local mode: the position, radius or hysteresis is not usable"
             ) from None
+        if local.after_lock is not None:
+            local.after_lock()
 
         features = await self._zone_features(
             session, f"{NWS_API_BASE}?zone=", parts, user_agent=user_agent

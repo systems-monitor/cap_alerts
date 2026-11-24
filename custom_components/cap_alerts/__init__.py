@@ -48,6 +48,9 @@ from .geometry_store import GeometryStore
 from .issues import async_delete_issues, async_sync_issues
 from .providers import get_provider
 from .providers.cap_content_cache import CAPContentCache
+from .providers.nws import NWSProvider
+from .providers.nws_local import NWSLocalHost, local_mode
+from .providers.nws_lock_data import LockRecordFile
 from .restore import AlertRestoreStore
 from .views import CapAlertsGeometryView
 from .websocket import async_register as async_register_ws
@@ -109,6 +112,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: CAPAlertsConfigEntry) ->
         domain_data["registered"] = True
 
     provider = get_provider(entry.data[CONF_PROVIDER])
+    # NWS local mode (#316): the entry's lock records and the zone dataset,
+    # in place before the first poll. Captured here, so a change to either
+    # value reloads the entry (``_async_entry_updated``).
+    local, remember = local_mode(entry.data, entry.options)
+    domain_data.setdefault("nws_local", {})[entry.entry_id] = (local, remember)
+    if local and isinstance(provider, NWSProvider):
+        host = NWSLocalHost(hass, entry.entry_id, remember=remember)
+        await host.async_attach(provider)
+        entry.async_on_unload(host.async_detach)
     coordinator = AlertsDataUpdateCoordinator(
         hass,
         entry,
@@ -205,6 +217,10 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Clear the repairs and the restore file of an entry that is being deleted."""
     async_delete_issues(hass, entry)
     await AlertRestoreStore(hass, entry.entry_id).async_remove()
+    # The lock records of an NWS entry that ran in local mode (#316). They
+    # give the area away, so they do not outlive the entry.
+    await LockRecordFile(hass, entry.entry_id).async_remove()
+    hass.data.get(DOMAIN, {}).get("nws_local", {}).pop(entry.entry_id, None)
 
 
 async def _async_entry_updated(
@@ -238,6 +254,12 @@ async def _async_entry_updated(
     # was built (the ingest, the poll-vs-resync interval), so a clean reload is
     # simpler and safer than in-place re-wiring.
     if coordinator.streaming_enabled(entry) != coordinator.streaming:
+        hass.config_entries.async_schedule_reload(entry.entry_id)
+        return
+    # NWS local mode and its lock-record setting decide what was loaded and
+    # handed to the provider at setup (#316).
+    captured = hass.data.get(DOMAIN, {}).get("nws_local", {}).get(entry.entry_id)
+    if captured is not None and captured != local_mode(entry.data, entry.options):
         hass.config_entries.async_schedule_reload(entry.entry_id)
         return
     coordinator.update_interval = coordinator.resolve_update_interval(entry)
