@@ -107,7 +107,7 @@ custom_components/cap_alerts/
     geometry.py           # shared CAP shapes → GeoJSON; polygon/point selection, zero-radius circles
     gps.py                # shared GPS-mode helpers: lat,lon parsing, ray-cast point-in-polygon, rings off a CAPAlert geometry
     <name>_conventions.py # one per provider: its SourceConventions row(s), the helpers the row references, its icon classifier, exposed as the CONVENTIONS mapping the provider declares
-    nws.py                # NWS GeoJSON API — zone/GPS/tracker
+    nws.py                # NWS GeoJSON API — zone/GPS/tracker; with the local_zones option a GPS or tracker entry runs in local mode (#316): it asks alerts/active?zone= about the lists from nws_matching.py around the lock record's apparent centre, one request per list, halving a list refused with HTTP 500, places the replies against the true position here, and makes the cancellation lookup over the same lists whenever the area has had an alert, in range or not. It never sends the position and never falls back to point=: without the zone data the host supplies (NWSProvider.local) the poll fails. Nothing sets NWSProvider.local yet
     eccc.py               # Environment Canada NAAD Atom feed (GeoRSS host union + CAP bodies); the index download and its parse are shared by the entries on a session (#420)
     eccc_ingest.py        # NAADIngest (PushIngest): the live document set, admission, heartbeat rebuilds, reconnect/resync backfill, repository recovery (#164)
     naad_stream.py        # NAAD TLS streaming transport: frame reassembly, heartbeats, watchdog, reconnect/backoff — no alert semantics

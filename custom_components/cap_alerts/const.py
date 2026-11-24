@@ -88,6 +88,16 @@ CONF_STREAMING = "streaming"
 CONF_FEED_SOURCE = "feed_source"
 CONF_ALERT_LEVEL = "alert_level"
 CONF_GDACS_EVENT_TYPES = "gdacs_event_types"
+# NWS local mode (#316): a GPS or tracker entry asks NWS about zones around
+# an offset position and places each alert here, so the coordinates are never
+# sent. The radius is how far from the position an alert may be and still be
+# delivered; it has no upper limit. The hysteresis is how far a tracker may
+# move, as a percentage of the radius, before the request is recalculated.
+CONF_LOCAL_ZONES = "local_zones"
+CONF_RADIUS_KM = "radius_km"
+CONF_HYSTERESIS_PCT = "hysteresis_pct"
+DEFAULT_RADIUS_KM = 100.0
+DEFAULT_HYSTERESIS_PCT = 50.0
 
 # Defaults
 DEFAULT_SCAN_INTERVAL = 300  # seconds

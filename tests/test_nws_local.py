@@ -1,0 +1,965 @@
+"""The NWS provider in local mode: alerts by radius, coordinates never sent (#316).
+
+In local mode a GPS or tracker entry asks ``alerts/active?zone=`` about the
+zones around an offset position (``providers/nws_offset.py``), with the list
+calculated by ``providers/nws_matching.py``, and places each alert in the
+reply against the true position here. These tests run the provider's whole
+poll against a stand-in for the service and hold it to three things:
+
+* what it returns is what placing every alert in the country would return,
+  so asking about fewer zones loses nothing;
+* nothing it sends depends on where the position is within the lock record's
+  hold: not the zones, not the number of requests, and not whether the
+  cancellation lookup is made;
+* when it cannot run, it fails. It never falls back to ``point=``.
+
+The zones are a lattice of half-degree squares over 36 to 44 north and 80 to
+68 west, each one a forecast zone and a county. At 40 north a square is 56 km
+tall and 43 km wide.
+"""
+
+from __future__ import annotations
+
+import random
+import threading
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+
+from custom_components.cap_alerts.providers import ProviderError
+from custom_components.cap_alerts.providers import nws as _nws_mod
+from custom_components.cap_alerts.providers.nws import LocalZones, NWSProvider
+from custom_components.cap_alerts.providers.nws_matching import (
+    REQUEST_LIMIT,
+    place_alerts,
+    request_codes,
+)
+from custom_components.cap_alerts.providers.nws_offset import (
+    TRACKER_MIN_HOLD_KM,
+    LockStore,
+    displaced,
+)
+from custom_components.cap_alerts.providers.nws_zones import ZoneSet, haversine_km
+from tests.test_nws_matching import _lattice
+
+_ZONES_URL = "https://api.weather.gov/zones"
+_HOME = (40.25, -74.25)
+_TRACKER = {"tracker_entity": "device_tracker.someone", "gps_loc": "40.25,-74.25"}
+_FIXED = {"gps_loc": "40.25,-74.25"}
+_LOCAL = {"local_zones": True, "radius_km": 100.0, "hysteresis_pct": 50.0}
+
+
+@pytest.fixture(scope="module")
+def lattice() -> ZoneSet:
+    """16 by 24 squares over 36 to 44 north, 80 to 68 west: 768 zones."""
+    return _lattice(36.0, -80.0, 16, 24, "NY")
+
+
+def _number(lat: float, lon: float) -> int:
+    """The number of the lattice square a position is in."""
+    return int((lat - 36.0) / 0.5) * 24 + int((lon + 80.0) / 0.5)
+
+
+def _alert(
+    tracking: int,
+    squares: list[int],
+    *,
+    msg_type: str = "Alert",
+    polygon: list[list[float]] | None = None,
+    status: str = "Actual",
+    expires: str = "2099-01-01T00:00:00+00:00",
+) -> dict[str, Any]:
+    """An alert for some lattice squares, by zone, or by polygon when given.
+
+    Identity keys on the VTEC event, not the action, so a cancellation lands
+    on the ID of the warning it ends.
+    """
+    action = {"Alert": "NEW", "Update": "CON", "Cancel": "CAN"}[msg_type]
+    codes = [f"NYZ{square:03d}" for square in squares]
+    return {
+        "geometry": {"type": "Polygon", "coordinates": [polygon]} if polygon else None,
+        "properties": {
+            "id": f"https://api.weather.gov/alerts/urn:oid:{tracking:04d}.{action}",
+            "event": "Severe Thunderstorm Warning",
+            "messageType": msg_type,
+            "status": status,
+            "severity": "Severe",
+            "expires": expires,
+            "affectedZones": [f"{_ZONES_URL}/forecast/{code}" for code in codes],
+            "geocode": {"UGC": codes},
+            "parameters": {
+                "VTEC": [
+                    f"/O.{action}.KOKX.SV.W.{tracking:04d}.260414T1947Z-260414T2045Z/"
+                ]
+            },
+        },
+    }
+
+
+def _everywhere() -> list[dict[str, Any]]:
+    """One alert for each lattice square, numbered as the square is."""
+    return [_alert(square, [square]) for square in range(16 * 24)]
+
+
+class _NWS:
+    """Stands in for ``_fetch_page``: answers ``zone=`` the way the service does."""
+
+    def __init__(
+        self,
+        active: list[dict[str, Any]],
+        cancel: list[dict[str, Any]] | None = None,
+        *,
+        longest: int | None = None,
+        status: int | None = None,
+        page: int | None = None,
+    ) -> None:
+        self.active = active
+        self.cancel = cancel or []
+        self.longest = longest  # a longer zone list is answered with HTTP 500
+        self.status = status  # every request is answered with this status
+        self.page = page  # features per page, to exercise pagination
+        self.urls: list[str] = []
+
+    async def __call__(
+        self, _session: Any, url: str, *, user_agent: str | None = None
+    ) -> dict[str, Any]:
+        self.urls.append(url)
+        query = parse_qs(urlparse(url).query)
+        if self.status is not None:
+            raise _nws_mod._StatusError(self.status)
+        asked = query["zone"][0].split(",")
+        if self.longest is not None and len(asked) > self.longest:
+            raise _nws_mod._StatusError(500)
+        pool = self.cancel if "message_type" in query else self.active
+        found = [
+            alert
+            for alert in pool
+            if set(alert["properties"]["geocode"]["UGC"]) & set(asked)
+        ]
+        reply: dict[str, Any] = {"type": "FeatureCollection", "features": found}
+        if "message_type" in query:
+            # ``alerts`` links to a next page whenever the reply holds
+            # anything, and that page is empty (seen live, 2026-11-24).
+            if "cursor" in query:
+                reply["features"] = []
+            elif found:
+                reply["pagination"] = {"next": f"{url}&cursor=next"}
+            return reply
+        if self.page is not None:
+            start = int(query.get("cursor", ["0"])[0])
+            reply["features"] = found[start : start + self.page]
+            if start + self.page < len(found):
+                base = url.split("&cursor=")[0]
+                reply["pagination"] = {"next": f"{base}&cursor={start + self.page}"}
+        return reply
+
+    def asked(self, *, cancel: bool = False) -> list[list[str]]:
+        """The zone list of each request made, of one kind."""
+        return [
+            parse_qs(urlparse(url).query)["zone"][0].split(",")
+            for url in self.urls
+            if ("message_type=cancel" in url) is cancel and "cursor=" not in url
+        ]
+
+    def shape(self) -> list[tuple[str, tuple[str, ...]]]:
+        """What the service saw, without the time of asking."""
+        seen = []
+        for url in self.urls:
+            query = parse_qs(urlparse(url).query)
+            kind = "cancel" if "message_type" in query else "active"
+            seen.append((kind, tuple(query["zone"][0].split(","))))
+        return seen
+
+
+def _provider(zones: ZoneSet, seed: int = 316, **store: Any) -> NWSProvider:
+    provider = NWSProvider()
+
+    async def supply() -> ZoneSet:
+        return zones
+
+    provider.local = LocalZones(
+        zones=supply, locks=LockStore(rng=random.Random(seed), **store)
+    )
+    return provider
+
+
+async def _poll(
+    provider: NWSProvider,
+    service: _NWS,
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, Any] | None = None,
+    options: dict[str, Any] | None = None,
+) -> list[Any]:
+    monkeypatch.setattr(provider, "_fetch_page", service)
+    return await provider.async_fetch(None, config or _TRACKER, options or _LOCAL)
+
+
+def _at(lat: float, lon: float, *, tracker: bool = True) -> dict[str, Any]:
+    config = {"gps_loc": f"{lat},{lon}"}
+    if tracker:
+        config["tracker_entity"] = "device_tracker.someone"
+    return config
+
+
+def _events(alerts: list[Any]) -> set[str]:
+    """The VTEC tracking numbers of what was returned, as the squares' numbers."""
+    return {alert.parameters["VTEC"][0].split(".")[5] for alert in alerts}
+
+
+def _placed_here(zones: ZoneSet, pool: list[dict[str, Any]], lat: float, lon: float):
+    """What placing every alert there is would give: the answer to match."""
+    return {
+        where.feature["properties"]["parameters"]["VTEC"][0].split(".")[5]
+        for where in place_alerts(zones, pool, lat, lon, 100.0)
+    }
+
+
+# ---------------------------------------------------------------------------
+# What it returns
+# ---------------------------------------------------------------------------
+
+
+async def test_it_returns_every_alert_within_the_radius_and_none_beyond(
+    lattice, monkeypatch
+):
+    """The reply holds alerts for a much wider area than the radius, because
+    the request is made around another centre. Those returned are the ones
+    within 100 km of the true position: the same set that placing every alert
+    in the country gives."""
+    pool = _everywhere()
+    service = _NWS(pool)
+
+    alerts = await _poll(_provider(lattice), service, monkeypatch)
+
+    assert _events(alerts) == _placed_here(lattice, pool, *_HOME)
+    assert f"{_number(*_HOME):04d}" in _events(alerts)
+    # Far more came back than was kept, and far less than there is.
+    asked = {code for part in service.asked() for code in part}
+    replied = [a for a in pool if set(a["properties"]["geocode"]["UGC"]) & asked]
+    assert len(alerts) < len(replied) < len(pool)
+    for alert in alerts:
+        square = int(alert.parameters["VTEC"][0].split(".")[5])
+        south, west = 36.0 + 0.5 * (square // 24), -80.0 + 0.5 * (square % 24)
+        nearest = haversine_km(
+            _HOME[0],
+            _HOME[1],
+            min(max(_HOME[0], south), south + 0.5),
+            min(max(_HOME[1], west), west + 0.5),
+        )
+        assert nearest <= 100.0 * 1.02
+
+
+async def test_a_polygon_alert_is_placed_by_its_polygon(lattice, monkeypatch):
+    """A warning drawn over one corner of a far zone is beyond the radius
+    even though it names a zone, and one drawn nearby is within it."""
+    here = _number(*_HOME)
+    near = _alert(1, [here], polygon=[[-74.3, 40.2], [-74.2, 40.2], [-74.2, 40.3]])
+    far = _alert(2, [here], polygon=[[-79.9, 36.1], [-79.8, 36.1], [-79.8, 36.2]])
+
+    alerts = await _poll(_provider(lattice), _NWS([near, far]), monkeypatch)
+
+    assert _events(alerts) == {"0001"}
+
+
+@given(
+    lat=st.floats(37.5, 42.5),
+    lon=st.floats(-78.0, -70.0),
+    seed=st.integers(0, 10_000),
+    tracker=st.booleans(),
+)
+@settings(max_examples=40, suppress_health_check=[HealthCheck.function_scoped_fixture])
+async def test_wherever_the_position_is_nothing_within_the_radius_is_lost(
+    lattice, lat, lon, seed, tracker
+):
+    """The property the mode rests on, through the provider: for any position
+    and any offset drawn, the provider returns exactly what placing every
+    alert in the country returns."""
+    pool = _everywhere()
+    provider = _provider(lattice, seed)
+    provider._fetch_page = _NWS(pool)  # type: ignore[method-assign]
+
+    alerts = await provider.async_fetch(None, _at(lat, lon, tracker=tracker), _LOCAL)
+
+    assert _events(alerts) == _placed_here(lattice, pool, lat, lon)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"parameters": {"VTEC": {"a": 1}}},
+        {"parameters": {"VTEC": [7]}},
+        {"parameters": ["VTEC"]},
+        {"parameters": {}, "id": 7},
+        {"expires": 7},
+    ],
+)
+async def test_a_damaged_record_beyond_the_radius_does_not_fail_the_poll(
+    lattice, monkeypatch, damage
+):
+    """The reply covers hundreds of zones, most of them beyond the radius.
+    A record there that cannot even be identified is not this entry's, and
+    the alerts that are still arrive."""
+    here = _number(*_HOME)
+    east = _number(40.25, -72.65)  # 135 km east: asked about, and out of range
+    far = _alert(2, [east])
+    far["properties"].update(damage)
+    first, second = _NWS([_alert(1, [here]), far]), _NWS([far, _alert(1, [here])])
+
+    provider = _provider(lattice)
+    alerts = await _poll(provider, first, monkeypatch)
+    again = await _poll(_provider(lattice), second, monkeypatch)
+    # And on the next poll, when what the area held is carried over.
+    later = await _poll(provider, _NWS([_alert(1, [here])]), monkeypatch)
+
+    assert _events(alerts) == _events(again) == _events(later) == {"0001"}
+    for service in (first, second):
+        assert f"NYZ{east:03d}" in {code for part in service.asked() for code in part}
+
+
+async def test_test_messages_are_dropped_in_local_mode_as_in_any_other(
+    lattice, monkeypatch
+):
+    here = _number(*_HOME)
+    pool = [_alert(1, [here]), _alert(2, [here], status="Test")]
+
+    alerts = await _poll(_provider(lattice), _NWS(pool), monkeypatch)
+
+    assert _events(alerts) == {"0001"}
+
+
+async def test_an_entry_configured_by_zone_is_not_affected_by_the_option(
+    lattice, monkeypatch
+):
+    service = _NWS([_alert(1, [5])])
+
+    alerts = await _poll(
+        _provider(lattice), service, monkeypatch, config={"zone_id": "NYZ005"}
+    )
+
+    assert _events(alerts) == {"0001"}
+    assert service.asked() == [["NYZ005"]]
+
+
+async def test_with_the_option_off_the_entry_asks_by_point_as_before(
+    lattice, monkeypatch
+):
+    asked = []
+
+    async def page(_session, url, *, user_agent=None):
+        asked.append(url)
+        return {"type": "FeatureCollection", "features": []}
+
+    provider = _provider(lattice)
+    monkeypatch.setattr(provider, "_fetch_page", page)
+    await provider.async_fetch(None, _TRACKER, {"local_zones": False})
+
+    assert asked == [f"{_nws_mod.NWS_API_BASE}?point=40.25,-74.25"]
+
+
+# ---------------------------------------------------------------------------
+# What it sends
+# ---------------------------------------------------------------------------
+
+
+async def test_the_request_is_the_one_calculated_from_the_lock_record(
+    lattice, monkeypatch
+):
+    """The zones asked about are those around the record's apparent centre,
+    out to the radius plus the largest offset and the hold. No request is
+    made by point and none carries a coordinate."""
+    provider = _provider(lattice)
+    service = _NWS(_everywhere())
+
+    await _poll(provider, service, monkeypatch)
+
+    assert provider.local is not None
+    lock = provider.local.locks.lock_for(
+        *_HOME,
+        radius_km=100.0,
+        hysteresis_pct=50.0,
+        today=1,
+        min_hold_km=TRACKER_MIN_HOLD_KM,
+    )
+    assert haversine_km(*_HOME, *lock.centre) > 24.0
+    expected = request_codes(lattice, *lock.centre, lock.request_radius_km(100.0))
+    assert [code for part in service.asked() for code in part] == expected
+    for url in service.urls:
+        assert "point" not in url
+        assert "40.25" not in url
+        assert "74.25" not in url
+        assert set(parse_qs(urlparse(url).query)) <= {"zone", "message_type", "start"}
+
+
+async def test_a_tracker_s_request_holds_until_the_hold_is_left(lattice, monkeypatch):
+    """Radius 100 km at 50%: the request made at the first position serves
+    every position within 50 km of it, and is recalculated beyond that."""
+    provider = _provider(lattice)
+    service = _NWS(_everywhere())
+
+    await _poll(provider, service, monkeypatch)
+    first = service.shape()
+    for distance, bearing in ((10.0, 0.0), (30.0, 120.0), (49.0, 250.0)):
+        service.urls.clear()
+        await _poll(
+            provider,
+            service,
+            monkeypatch,
+            config=_at(*displaced(*_HOME, distance, bearing)),
+        )
+        assert [seen for seen in service.shape() if seen[0] == "active"] == first
+
+    service.urls.clear()
+    await _poll(
+        provider, service, monkeypatch, config=_at(*displaced(*_HOME, 80.0, 90.0))
+    )
+    assert [seen for seen in service.shape() if seen[0] == "active"] != first
+
+
+async def test_a_fixed_location_has_no_hold_and_a_tracker_never_less_than_the_minimum(
+    lattice, monkeypatch
+):
+    """A fixed location does not move, so the hysteresis is not applied to
+    it and the request reaches no farther than it must. A tracker's record
+    holds for the hysteresis, and for 8 km when that would be less."""
+    fixed, tracker, slow = (_provider(lattice, seed) for seed in (1, 2, 3))
+
+    await _poll(fixed, _NWS([]), monkeypatch, config=_FIXED)
+    await _poll(tracker, _NWS([]), monkeypatch)
+    await _poll(slow, _NWS([]), monkeypatch, options={**_LOCAL, "hysteresis_pct": 1.0})
+
+    def record(provider: NWSProvider, pct: float, minimum: float):
+        assert provider.local is not None
+        assert len(provider.local.locks) == 1
+        return provider.local.locks.lock_for(
+            *_HOME, radius_km=100.0, hysteresis_pct=pct, today=1, min_hold_km=minimum
+        )
+
+    assert record(fixed, 0.0, 0.0).hold_km == 0.0
+    assert record(tracker, 50.0, TRACKER_MIN_HOLD_KM).hold_km == 50.0
+    assert record(slow, 1.0, TRACKER_MIN_HOLD_KM).hold_km == TRACKER_MIN_HOLD_KM
+    for provider in (fixed, tracker, slow):
+        assert provider.local is not None
+        assert len(provider.local.locks) == 1  # looking did not make another
+
+
+async def test_the_defaults_are_100_km_and_50_percent(lattice, monkeypatch):
+    provider = _provider(lattice)
+
+    await _poll(provider, _NWS([]), monkeypatch, options={"local_zones": True})
+
+    assert provider.local is not None
+    lock = provider.local.locks.lock_for(
+        *_HOME,
+        radius_km=100.0,
+        hysteresis_pct=50.0,
+        today=1,
+        min_hold_km=TRACKER_MIN_HOLD_KM,
+    )
+    assert lock.hold_km == 50.0
+    assert len(provider.local.locks) == 1
+
+
+async def test_a_long_list_is_asked_in_parts_and_an_alert_in_two_is_returned_once(
+    lattice, monkeypatch
+):
+    """At a radius of 250 km the request names more zones than one request
+    may. An alert naming a zone in each part comes back twice."""
+    provider = _provider(lattice)
+    options = {**_LOCAL, "radius_km": 250.0}
+    service = _NWS([])
+    await _poll(provider, service, monkeypatch, options=options)
+    parts = service.asked()
+    assert len(parts) > 1
+    assert all(len(part) <= REQUEST_LIMIT for part in parts)
+
+    here = _number(*_HOME)
+    spanning = _alert(7, [here])
+    spanning["properties"]["geocode"]["UGC"] += [parts[0][0], parts[-1][-1]]
+    service = _NWS([spanning])
+    alerts = await _poll(provider, service, monkeypatch, options=options)
+
+    assert len(service.asked()) == len(parts)
+    assert len(alerts) == 1
+
+
+async def test_a_reply_in_pages_is_read_to_the_end(lattice, monkeypatch):
+    pool = _everywhere()
+    whole = await _poll(_provider(lattice), _NWS(pool), monkeypatch)
+    service = _NWS(pool, page=20)
+
+    paged = await _poll(_provider(lattice), service, monkeypatch)
+
+    assert _events(paged) == _events(whole)
+    assert any("cursor=" in url for url in service.urls)
+
+
+# ---------------------------------------------------------------------------
+# A list the service refuses as too long
+# ---------------------------------------------------------------------------
+
+
+async def test_a_list_refused_with_http_500_is_asked_again_in_halves(
+    lattice, monkeypatch
+):
+    """NWS answered a request naming 426 zones and failed on one naming 462.
+    If its limit falls below the 300 asked here, the list is halved until it
+    is accepted, and nothing is lost."""
+    pool = _everywhere()
+    options = {**_LOCAL, "radius_km": 250.0}
+    whole = await _poll(_provider(lattice), _NWS(pool), monkeypatch, options=options)
+    service = _NWS(pool, longest=100)
+    provider = _provider(lattice)
+
+    alerts = await _poll(provider, service, monkeypatch, options=options)
+
+    assert _events(alerts) == _events(whole)
+    assert len(alerts) == len(whole)
+    answered = [part for part in service.asked() if len(part) <= 100]
+    assert {code for part in answered for code in part} == {
+        code for part in service.asked() for code in part
+    }
+
+    # The list was halved twice. The shorter length is the one that worked,
+    # and the next poll asks at it with no request refused.
+    service.urls.clear()
+    again = await _poll(provider, service, monkeypatch, options=options)
+
+    assert _events(again) == _events(whole)
+    assert max(len(part) for part in service.asked()) <= 100
+
+
+async def test_the_length_that_was_accepted_is_used_for_a_day_and_then_forgotten(
+    lattice, monkeypatch
+):
+    """Without the memory the entry would send, on every poll, one request
+    it knows will fail. With no end to it, one passing failure would double
+    the entry's requests until a restart."""
+    options = {**_LOCAL, "radius_km": 250.0}
+    provider = _provider(lattice)
+    refusing = _NWS(_everywhere(), longest=200)
+    first = await _poll(provider, refusing, monkeypatch, options=options)
+    assert max(len(part) for part in refusing.asked()) > 200  # it was refused once
+
+    refusing.urls.clear()
+    second = await _poll(provider, refusing, monkeypatch, options=options)
+
+    assert _events(second) == _events(first)
+    assert max(len(part) for part in refusing.asked()) <= 200  # and not again
+    assert {code for part in refusing.asked() for code in part} == set(
+        request_codes(
+            lattice,
+            *provider.local.locks.lock_for(
+                *_HOME,
+                radius_km=250.0,
+                hysteresis_pct=50.0,
+                today=1,
+                min_hold_km=TRACKER_MIN_HOLD_KM,
+            ).centre,
+            250.0 + 87.5 + 125.0 + 0.01,
+        )
+    )
+
+    # A day later the full length is tried again.
+    assert provider._limit_until is not None
+    provider._limit_until -= _nws_mod._HALVING_REMEMBERED
+    accepting = _NWS(_everywhere())
+    third = await _poll(provider, accepting, monkeypatch, options=options)
+
+    assert _events(third) == _events(first)
+    assert max(len(part) for part in accepting.asked()) > 200
+    assert provider._limit == REQUEST_LIMIT
+
+
+async def test_a_failure_that_halving_does_not_cure_teaches_nothing(
+    lattice, monkeypatch
+):
+    provider = _provider(lattice)
+
+    with pytest.raises(ProviderError):
+        await _poll(provider, _NWS([], longest=0), monkeypatch)
+
+    assert provider._limit == REQUEST_LIMIT
+    assert provider._limit_until is None
+
+
+async def test_a_short_list_that_fails_is_a_failure_and_is_not_halved(
+    lattice, monkeypatch
+):
+    """Below 50 zones a 500 is the service failing. Halving would only
+    multiply the requests made during an outage."""
+    service = _NWS([], longest=0)
+    provider = _provider(lattice)
+
+    with pytest.raises(ProviderError, match="NWS API returned 500"):
+        await _poll(provider, service, monkeypatch)
+
+    lengths = [len(part) for part in service.asked()]
+    assert lengths[-1] <= 50
+    # One request for the list, then the first half of each halving.
+    assert lengths == sorted(lengths, reverse=True)
+    assert len(lengths) <= 4
+
+
+@pytest.mark.parametrize("status", [400, 403, 429, 502, 503])
+async def test_any_other_status_fails_at_once(lattice, monkeypatch, status):
+    service = _NWS([], status=status)
+
+    with pytest.raises(ProviderError, match=f"NWS API returned {status}"):
+        await _poll(_provider(lattice), service, monkeypatch)
+
+    assert len(service.urls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Cancellations
+# ---------------------------------------------------------------------------
+
+
+async def test_a_cancelled_alert_is_ended_and_the_lookup_asks_about_the_same_zones(
+    lattice, monkeypatch
+):
+    here = _number(*_HOME)
+    provider = _provider(lattice)
+    await _poll(provider, _NWS([_alert(1, [here])]), monkeypatch)
+
+    service = _NWS([], cancel=[_alert(1, [here], msg_type="Cancel")])
+    alerts = await _poll(provider, service, monkeypatch)
+
+    assert [alert.msg_type for alert in alerts] == ["Cancel"]
+    assert service.asked(cancel=True) == service.asked()
+    for url in service.urls:
+        assert "point" not in url
+
+
+async def test_the_lookup_reads_one_page_as_the_lookup_by_point_always_has(
+    lattice, monkeypatch
+):
+    """The service links to a next page with every cancellation reply that
+    holds anything, and the page is empty. Following it would add a request
+    to every list, on every poll, for nothing."""
+    here = _number(*_HOME)
+    provider = _provider(lattice)
+    await _poll(provider, _NWS([_alert(1, [here])]), monkeypatch)
+
+    service = _NWS([], cancel=[_alert(1, [here], msg_type="Cancel")])
+    alerts = await _poll(provider, service, monkeypatch)
+
+    assert [alert.msg_type for alert in alerts] == ["Cancel"]
+    assert [url for url in service.urls if "cursor=" in url] == []
+    assert len(service.urls) == 2  # the active alerts, and one lookup
+
+
+async def test_a_lookup_asked_in_halves_reads_one_page_of_each(lattice, monkeypatch):
+    here = _number(*_HOME)
+    provider = _provider(lattice)
+    await _poll(provider, _NWS([_alert(1, [here])]), monkeypatch)
+
+    service = _NWS([], cancel=[_alert(1, [here], msg_type="Cancel")], longest=60)
+    alerts = await _poll(provider, service, monkeypatch)
+
+    assert [alert.msg_type for alert in alerts] == ["Cancel"]
+    lookups = service.asked(cancel=True)
+    assert len(lookups[0]) > 60  # refused, and so asked again in halves
+    assert len(lookups) > 2
+    assert [url for url in service.urls if "cursor=" in url] == []
+
+
+@pytest.mark.parametrize("features", [None, "x", 7, {"a": 1}])
+async def test_a_lookup_reply_with_no_list_of_alerts_ends_nothing_and_fails_nothing(
+    lattice, monkeypatch, features
+):
+    here = _number(*_HOME)
+    provider = _provider(lattice)
+    await _poll(provider, _NWS([_alert(1, [here])]), monkeypatch)
+    service = _NWS([_alert(1, [here])])
+
+    async def page(_session, url, *, user_agent=None):
+        if "message_type=cancel" in url:
+            return {"type": "FeatureCollection", "features": features}
+        return await service(_session, url, user_agent=user_agent)
+
+    monkeypatch.setattr(provider, "_fetch_page", page)
+    alerts = await provider.async_fetch(None, _TRACKER, _LOCAL)
+
+    assert _events(alerts) == {"0001"}
+
+
+async def test_the_lookup_is_made_for_the_area_whether_or_not_an_alert_is_in_range(
+    lattice, monkeypatch
+):
+    """Which alerts are within the radius depends on the position. A lookup
+    made only when one is would tell NWS, poll by poll, whether the position
+    is within the radius of the alerts it knows about. So two trackers under
+    one lock record, one within range of the only alert and one not, must
+    look the same to the service on every poll."""
+    east = _number(40.25, -73.1)  # about 97 km east of the first position
+    assert f"{east:04d}" in _placed_here(lattice, [_alert(east, [east])], *_HOME)
+    away = displaced(*_HOME, 45.0, 270.0)  # within the hold, out of range
+    assert not _placed_here(lattice, [_alert(east, [east])], *away)
+
+    seen = []
+    for position in (_HOME, away):
+        provider = _provider(lattice, seed=5)
+        # Both take up the record made at the first position.
+        assert provider.local is not None
+        provider.local.locks.lock_for(
+            *_HOME,
+            radius_km=100.0,
+            hysteresis_pct=50.0,
+            today=1,
+            min_hold_km=TRACKER_MIN_HOLD_KM,
+        )
+        service = _NWS([_alert(east, [east])])
+        returned = []
+        for _ in range(3):
+            alerts = await _poll(provider, service, monkeypatch, config=_at(*position))
+            returned.append(len(alerts))
+        seen.append((service.shape(), returned))
+
+    assert seen[0][1] == [1, 1, 1]
+    assert seen[1][1] == [0, 0, 0]
+    assert seen[0][0] == seen[1][0]
+    assert [kind for kind, _zones in seen[0][0]].count("cancel") == 2
+
+
+async def test_no_lookup_is_made_while_the_area_has_had_no_alert(lattice, monkeypatch):
+    provider = _provider(lattice)
+    service = _NWS([])
+
+    for _ in range(3):
+        await _poll(provider, service, monkeypatch)
+
+    assert service.asked(cancel=True) == []
+    assert len(service.asked()) == 3
+
+
+async def test_an_alert_left_behind_by_the_tracker_is_not_ended_a_second_time(
+    lattice, monkeypatch
+):
+    """The tracker moves out of range of a warning that is still running. The
+    store drops it then. When NWS later cancels the warning, no cancellation
+    is returned for it: that would end an alert the store no longer holds."""
+    east = _number(40.25, -73.1)
+    away = _at(*displaced(*_HOME, 45.0, 270.0))
+    provider = _provider(lattice)
+    warning = _alert(east, [east])
+    assert len(await _poll(provider, _NWS([warning]), monkeypatch)) == 1
+
+    # Still running, now out of range; cancelled over part of its area.
+    partial = _NWS([warning], cancel=[_alert(east, [east], msg_type="Cancel")])
+    assert await _poll(provider, partial, monkeypatch, config=away) == []
+    # Then gone from the active set, with its cancellation published.
+    ended = _NWS([], cancel=[_alert(east, [east], msg_type="Cancel")])
+    assert await _poll(provider, ended, monkeypatch, config=away) == []
+    assert len(ended.asked(cancel=True)) == 1  # it was looked for, and not ours
+
+
+async def test_an_alert_that_ends_while_in_range_is_ended_after_the_tracker_moves(
+    lattice, monkeypatch
+):
+    """The other case: the warning vanishes from the active set in the poll
+    the tracker moves away. It was ours when it ended, so its cancellation
+    is returned."""
+    east = _number(40.25, -73.1)
+    provider = _provider(lattice)
+    assert len(await _poll(provider, _NWS([_alert(east, [east])]), monkeypatch)) == 1
+
+    ended = _NWS([], cancel=[_alert(east, [east], msg_type="Cancel")])
+    alerts = await _poll(
+        provider, ended, monkeypatch, config=_at(*displaced(*_HOME, 45.0, 270.0))
+    )
+
+    assert [alert.msg_type for alert in alerts] == ["Cancel"]
+
+
+async def test_in_range_an_alert_s_life_is_what_it_is_for_an_entry_by_zone(
+    lattice, monkeypatch
+):
+    """An alert within the radius is tracked, dropped and ended exactly as
+    the same alert is for an entry configured with its zone. Here the warning
+    is re-sent as a test message, which is dropped while it stays eligible
+    for its cancellation, and is then cancelled."""
+    here = _number(*_HOME)
+    polls = [
+        _NWS([_alert(1, [here])]),
+        _NWS([_alert(1, [here], msg_type="Update", status="Test")]),
+        _NWS([], cancel=[_alert(1, [here], msg_type="Cancel")]),
+        _NWS([], cancel=[_alert(1, [here], msg_type="Cancel")]),
+    ]
+    local, by_zone = _provider(lattice), NWSProvider()
+    seen = []
+    for provider, config in (
+        (local, _TRACKER),
+        (by_zone, {"zone_id": f"NYZ{here:03d}"}),
+    ):
+        seen.append(
+            [
+                [
+                    alert.msg_type
+                    for alert in await _poll(provider, poll, monkeypatch, config)
+                ]
+                for poll in polls
+            ]
+        )
+
+    assert seen[0] == seen[1] == [["Alert"], [], ["Cancel"], []]
+
+
+async def test_a_failed_lookup_does_not_fail_the_poll(lattice, monkeypatch):
+    here = _number(*_HOME)
+    provider = _provider(lattice)
+    await _poll(provider, _NWS([_alert(1, [here])]), monkeypatch)
+
+    class _NoCancels(_NWS):
+        async def __call__(self, _session, url, *, user_agent=None):
+            if "message_type=cancel" in url:
+                self.urls.append(url)
+                raise _nws_mod._StatusError(503)
+            return await super().__call__(_session, url, user_agent=user_agent)
+
+    alerts = await _poll(provider, _NoCancels([_alert(1, [here])]), monkeypatch)
+
+    assert _events(alerts) == {"0001"}
+
+
+async def test_a_lookup_that_failed_is_made_again_on_the_next_poll(
+    lattice, monkeypatch
+):
+    """The warning has gone from the active set and the lookup for its
+    cancellation fails. The area still has an alert that may be cancelled, so
+    the lookup is made again, and the cancellation is returned then."""
+    here = _number(*_HOME)
+    provider = _provider(lattice)
+    await _poll(provider, _NWS([_alert(1, [here])]), monkeypatch)
+
+    down = _NWS([])
+    down.cancel = None  # type: ignore[assignment]
+
+    async def failing(_session, url, *, user_agent=None):
+        if "message_type=cancel" in url:
+            down.urls.append(url)
+            raise _nws_mod._StatusError(503)
+        return await _NWS.__call__(down, _session, url, user_agent=user_agent)
+
+    monkeypatch.setattr(provider, "_fetch_page", failing)
+    assert await provider.async_fetch(None, _TRACKER, _LOCAL) == []
+    assert len(down.asked(cancel=True)) == 1
+
+    back = _NWS([], cancel=[_alert(1, [here], msg_type="Cancel")])
+    alerts = await _poll(provider, back, monkeypatch)
+
+    assert [alert.msg_type for alert in alerts] == ["Cancel"]
+
+
+# ---------------------------------------------------------------------------
+# When it cannot run
+# ---------------------------------------------------------------------------
+
+
+async def test_without_zone_data_it_fails_and_sends_nothing(monkeypatch):
+    """The option is on and the host has supplied nothing to run it with.
+    Falling back to ``point=`` would send the coordinates."""
+    provider = NWSProvider()
+    service = _NWS([])
+
+    with pytest.raises(ProviderError, match="no zone data"):
+        await _poll(provider, service, monkeypatch)
+
+    assert service.urls == []
+
+
+async def test_a_dataset_that_cannot_be_loaded_fails_the_poll_and_sends_nothing(
+    monkeypatch,
+):
+    async def missing() -> ZoneSet:
+        raise ProviderError("NWS zone data missing: nothing at the path")
+
+    provider = NWSProvider()
+    provider.local = LocalZones(zones=missing, locks=LockStore())
+    service = _NWS([])
+
+    with pytest.raises(ProviderError, match="zone data missing"):
+        await _poll(provider, service, monkeypatch)
+
+    assert service.urls == []
+
+
+@pytest.mark.parametrize(
+    ("config", "options", "message"),
+    [
+        ({"gps_loc": "somewhere"}, _LOCAL, "position could not be read"),
+        ({"gps_loc": "40.25"}, _LOCAL, "position could not be read"),
+        ({"gps_loc": "nan,-74.25"}, _LOCAL, "is not usable"),
+        ({"gps_loc": "91.5,-74.25"}, _LOCAL, "is not usable"),
+        ({"gps_loc": "40.25,-974.25"}, _LOCAL, "is not usable"),
+        (_TRACKER, {**_LOCAL, "radius_km": "100"}, "radius_km is not a number"),
+        (_TRACKER, {**_LOCAL, "radius_km": True}, "radius_km is not a number"),
+        (_TRACKER, {**_LOCAL, "radius_km": None}, "radius_km is not a number"),
+        (_TRACKER, {**_LOCAL, "radius_km": -1.0}, "is not usable"),
+        (_TRACKER, {**_LOCAL, "radius_km": float("inf")}, "is not usable"),
+        (_TRACKER, {**_LOCAL, "radius_km": float("nan")}, "is not usable"),
+        (_TRACKER, {**_LOCAL, "hysteresis_pct": 101.0}, "is not usable"),
+        (
+            _TRACKER,
+            {**_LOCAL, "hysteresis_pct": [50]},
+            "hysteresis_pct is not a number",
+        ),
+    ],
+)
+async def test_an_unusable_position_or_setting_fails_without_repeating_it(
+    lattice, monkeypatch, config, options, message
+):
+    """The message is kept as the entry's last failure and lands in
+    diagnostics, so it names what was wrong and never the value."""
+    service = _NWS([])
+
+    with pytest.raises(ProviderError, match=message) as refused:
+        await _poll(_provider(lattice), service, monkeypatch, config, options)
+
+    assert service.urls == []
+    for value in ("74.25", "40.25", "91.5", "974", "somewhere", "101", "inf", "nan,"):
+        assert value not in str(refused.value)
+    assert str(refused.value) in {
+        "NWS local mode: the position could not be read",
+        "NWS local mode: the position, radius or hysteresis is not usable",
+        "NWS local mode: radius_km is not a number",
+        "NWS local mode: hysteresis_pct is not a number",
+    }
+    assert refused.value.__cause__ is None
+    assert refused.value.__suppress_context__ or refused.value.__context__ is None
+
+
+async def test_a_position_with_no_zone_in_reach_asks_nothing_and_returns_nothing(
+    lattice, monkeypatch
+):
+    """Mid-ocean, or abroad: there is nothing to ask about."""
+    service = _NWS(_everywhere())
+
+    alerts = await _poll(
+        _provider(lattice), service, monkeypatch, config=_at(10.0, -30.0)
+    )
+
+    assert alerts == []
+    assert service.urls == []
+
+
+async def test_the_zone_lookups_do_not_run_on_the_event_loop(lattice, monkeypatch):
+    """At a wide radius they take longer than the loop should wait."""
+    where: list[bool] = []
+
+    def recording(real):
+        def call(*args, **kwargs):
+            where.append(threading.current_thread() is threading.main_thread())
+            return real(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(_nws_mod, "request_codes", recording(request_codes))
+    monkeypatch.setattr(_nws_mod, "place_alerts", recording(place_alerts))
+
+    await _poll(_provider(lattice), _NWS(_everywhere()), monkeypatch)
+
+    assert where == [False, False]
