@@ -53,6 +53,8 @@ stores what ``as_dict`` returns. Distances are kilometres.
 
 from __future__ import annotations
 
+import json
+import re
 import secrets
 import threading
 from array import array
@@ -97,6 +99,15 @@ _MAX_DAY: Final = 10_000_000
 _FIELDS: Final = 7  # lat, lon, hold_km, offset_km, bearing, offset_max_km, day
 _LAT, _LON, _HOLD, _OFFSET, _BEARING, _OFFSET_MAX, _DAY = range(_FIELDS)
 _Row = tuple[float, float, float, float, float, float, int]
+
+# One record as it is written in a saved file: seven plain numbers in square
+# brackets. Used to find the records in a file that no longer reads as a
+# whole. Each part matches in one way only, so a search is linear in the
+# length of the text however the text is damaged.
+_NUMBER: Final = r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"
+_ROW_IN_TEXT: Final = re.compile(
+    r"\[\s*(?:" + _NUMBER + r"\s*,\s*){6}" + _NUMBER + r"\s*\]"
+)
 
 
 class RandomSource(Protocol):
@@ -519,6 +530,47 @@ class LockStore:
             store.changed = True
             return store, "; ".join(problems)
         return store, None
+
+    @classmethod
+    def salvage(
+        cls,
+        text: Any,
+        *,
+        remember: bool = True,
+        max_records: int = MAX_RECORDS,
+        rng: RandomSource | None = None,
+    ) -> tuple[LockStore, str]:
+        """A store from the text of a saved file that no longer reads as one.
+
+        For a file that was cut short, overwritten in part, or damaged so
+        that it is no longer the document ``as_dict`` returned. Every record
+        still written whole in the text is found and put through the checks
+        ``from_dict`` makes, in the order of the text, which is the order
+        the records were made in. Nothing in the text makes this raise. No
+        record is in force afterwards: which one was cannot be told from
+        the pieces, and the next position takes up the first made that
+        reaches it, as it would have. The second value says how many
+        records were recovered, for the log.
+        """
+        rows: list[Any] = []
+        if isinstance(text, str):
+            for found in _ROW_IN_TEXT.finditer(text):
+                try:
+                    rows.append(json.loads(found.group()))
+                except (ValueError, RecursionError):
+                    continue  # a number too long to read
+        store, problem = cls.from_dict(
+            {"version": STORE_VERSION, "current": None, "records": rows},
+            remember=remember,
+            max_records=max_records,
+            rng=rng,
+        )
+        store.changed = True
+        report = (
+            "the file does not read as it was written; "
+            f"{len(store)} record(s) recovered from it"
+        )
+        return store, f"{report}; {problem}" if problem else report
 
 
 def _record(row: Any) -> _Row | None:

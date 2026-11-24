@@ -1225,3 +1225,163 @@ def test_calls_from_several_threads_do_not_corrupt_the_store():
 def test_the_module_imports_nothing_from_home_assistant():
     source = Path(nws_offset.__file__).read_text(encoding="utf-8")
     assert "homeassistant" not in source
+
+
+# ---------------------------------------------------------------------------
+# A saved file that no longer reads as one
+# ---------------------------------------------------------------------------
+
+
+def _saved(count: int = 12, seed: int = 9) -> tuple[list[list[float]], str]:
+    """The records of a store with ``count`` of them, and the file's text."""
+    store = _store(seed)
+    for step in range(count):
+        store.lock_for(
+            35.0 + 0.9 * step,
+            -100.0 + 1.3 * step,
+            radius_km=100.0,
+            hysteresis_pct=50.0,
+            today=20 + step,
+        )
+    document = store.as_dict()
+    text = json.dumps(
+        {"version": 1, "minor_version": 1, "key": "cap_alerts.x", "data": document}
+    )
+    return document["records"], text
+
+
+def _spans(rows: list[list[float]], text: str) -> list[tuple[int, int]]:
+    """Where each record is written in the text."""
+    spans, start = [], 0
+    for row in rows:
+        at = text.index(json.dumps(row), start)
+        spans.append((at, at + len(json.dumps(row))))
+        start = spans[-1][1]
+    return spans
+
+
+def test_a_file_cut_short_anywhere_gives_back_every_record_written_whole():
+    """A write that stopped part way, or a disk that lost the end: at every
+    length the file could have been cut to, each record wholly before the
+    cut is recovered, in the order made, and nothing raises."""
+    rows, text = _saved()
+    spans = _spans(rows, text)
+    for cut in range(len(text) + 1):
+        store, report = LockStore.salvage(text[:cut])
+        whole = [row for row, (_start, end) in zip(rows, spans) if end <= cut]
+        assert store.as_dict()["records"] == whole, cut
+        assert f"{len(whole)} record(s) recovered" in report
+
+
+@given(
+    start=st.integers(0, 700),
+    length=st.integers(0, 200),
+    junk=st.text(max_size=60),
+)
+def test_a_file_overwritten_in_part_keeps_every_record_the_damage_missed(
+    start, length, junk
+):
+    """Whatever is written over a stretch of the file, the records lying
+    wholly outside the stretch come back, in order, and nothing raises."""
+    rows, text = _saved()
+    start = min(start, len(text))
+    damaged = text[:start] + junk + text[start + length :]
+
+    store, _report = LockStore.salvage(damaged)
+
+    recovered = store.as_dict()["records"]
+    untouched = [
+        row
+        for row, (begin, end) in zip(rows, _spans(rows, text))
+        if end <= start or begin >= start + length
+    ]
+    remaining = iter(recovered)
+    assert all(row in remaining for row in untouched)  # all there, in order
+    for row in recovered:
+        assert (
+            LockStore.from_dict({"version": 1, "current": None, "records": [row]})[1]
+            is None
+        )
+
+
+def test_what_is_recovered_is_checked_as_any_stored_record_is():
+    """Text holds whatever it holds. Seven numbers in brackets that could
+    not be a record made here are not taken for one."""
+    rows, text = _saved(3)
+    zero = "[0, 0, 0, 0, 0, 0, 0]"
+    no_offset = json.dumps([40.0, -74.0, 50.0, 0.0, 10.0, 56.33, 3])
+    far = json.dumps([140.0, -74.0, 50.0, 30.0, 10.0, 56.33, 3])
+    huge = "[" + "9" * 5000 + ", 1, 1, 1, 1, 1, 1]"
+    powers = "[1e999, -74.0, 50.0, 30.0, 10.0, 56.33, 3]"
+
+    store, report = LockStore.salvage(zero + no_offset + text + far + huge + powers)
+
+    assert store.as_dict()["records"] == rows
+    assert "3 record(s) recovered" in report
+    # Four are counted. The fifth holds a number too long to read at all.
+    assert "4 unreadable record(s) left out" in report
+
+
+def test_after_a_salvage_no_record_is_in_force_and_the_set_is_to_be_written():
+    rows, text = _saved(4)
+
+    store, _report = LockStore.salvage(text[:-3])
+
+    assert store.as_dict()["current"] is None
+    store, _report = LockStore.salvage(text[:-3])
+    assert store.changed
+    # The next position takes up the first made that reaches it, as before.
+    lock = store.lock_for(35.0, -100.0, radius_km=100.0, hysteresis_pct=50.0, today=40)
+    assert [lock.lat, lock.lon, lock.offset_km, lock.bearing_deg] == [
+        rows[0][0],
+        rows[0][1],
+        rows[0][3],
+        rows[0][4],
+    ]
+    assert len(store) == 4
+
+
+@pytest.mark.parametrize(
+    "text",
+    [None, b"[1,2,3,4,5,6,7]", 7, ["x"], "", "{}", "\x00" * 50],
+    ids=["none", "bytes", "number", "list", "empty", "braces", "zeros"],
+)
+def test_nothing_recoverable_gives_an_empty_store_and_says_so(text):
+    store, report = LockStore.salvage(text)
+
+    assert len(store) == 0
+    assert "0 record(s) recovered" in report
+
+
+def test_a_salvage_keeps_to_the_limit_and_to_the_setting():
+    rows, text = _saved(12)
+
+    few, report = LockStore.salvage(text, max_records=5)
+    none, _report = LockStore.salvage(text, remember=False)
+
+    assert few.as_dict()["records"] == rows[:5]
+    assert "7 record(s) beyond the limit of 5 left out" in report
+    assert len(none) == 0  # with remembering off only the record in force is kept
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("[" * 400_000, id="brackets"),
+        pytest.param("[1," * 150_000, id="starts"),
+        pytest.param("[" + "1" * 400_000, id="digits"),
+        pytest.param("[1, 2, 3, 4, 5, 6, " * 30_000, id="six-numbers"),
+        pytest.param("[1.1.1.1.1.1.1, " * 40_000, id="points"),
+        pytest.param("[1e1e1e1, 2, 3, 4, 5, 6, 7]" * 20_000, id="exponents"),
+    ],
+)
+def test_text_made_to_be_slow_to_search_is_not(text):
+    """The file is read up to 8 MB. A search of it must take time in
+    proportion to its length whatever it holds."""
+    import time
+
+    began = time.perf_counter()
+    store, _report = LockStore.salvage(text)
+
+    assert len(store) == 0
+    assert time.perf_counter() - began < 5.0
