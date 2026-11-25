@@ -560,12 +560,13 @@ async def test_an_alert_that_cannot_be_placed_counts_at_the_position(
 
     assert _count(hass, entry, "count").state == "1"
     assert _count(hass, entry, "count_nearby").state == "0"
+    # Attributes are sparse: an alert that was not placed carries no distance.
     (state,) = (
         state
         for state in hass.states.async_all("sensor")
-        if "distance_km" in state.attributes
+        if state.attributes.get("device_class") == "incident"
     )
-    assert state.attributes["distance_km"] is None
+    assert "distance_km" not in state.attributes
 
 
 async def test_a_product_without_vtec_is_counted_where_it_is(

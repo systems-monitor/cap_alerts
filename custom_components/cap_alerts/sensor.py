@@ -464,9 +464,9 @@ class AlertEntity(_CAPAlertsEntity):
         attrs = a.to_attributes()
         attrs["incident_platform_version"] = PLATFORM_VERSION
         # From a provider that places alerts (#316): how far the alert is
-        # from the position, 0 when it applies there, nothing when it could
-        # not be placed.
-        placement = _placement(self.coordinator)
-        if placement is not None:
-            attrs["distance_km"] = placement.get(a.id)
+        # from the position, 0 when it applies there. Left out when the
+        # alert could not be placed, as every unpopulated attribute is.
+        distance = (_placement(self.coordinator) or {}).get(a.id)
+        if distance is not None:
+            attrs["distance_km"] = distance
         return fit_to_budget(attrs)
