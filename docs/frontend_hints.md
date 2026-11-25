@@ -20,6 +20,8 @@ A configured location produces one device carrying:
 | Entity | State | Notes |
 | :-- | :-- | :-- |
 | `sensor.cap_alerts_<provider>_alert_count` | number of active alerts | Attributes `active` / `upcoming` split it on `onset`. Diagnostic. |
+| `sensor.cap_alerts_nws_nearby_alert_count` | number of alerts | NWS local mode only: alerts within the entry's radius that do not apply at its position. `alert_count` is then the alerts that do. Diagnostic. |
+| `sensor.cap_alerts_nws_alert_count_within_radius` | number of alerts | NWS local mode only: both together. Diagnostic. |
 | `sensor.cap_alerts_<provider>_last_updated` | ISO timestamp | `device_class: timestamp`. Diagnostic. |
 | `sensor.cap_alerts_<provider>_cap_alert_<event>_<hash>` | **normalized severity** | `device_class: incident`. One per active alert, created and removed each poll cycle. |
 | `button.cap_alerts_<provider>_refresh` | — | Forces an off-cycle fetch. Diagnostic. |
@@ -160,6 +162,7 @@ text, so a localized one matches no icon keyword.
 | ~~`geocode_ugc`, `geocode_same`, `geocode_clc`, `geocode_sgc`~~ | — | **Removed.** They republished codes `geocodes` already carried — the geocode surface twice on every alert. Read the container and take every scheme, well-known or not. |
 | ~~`affected_zones`, `affected_zone_uris`~~ | — | **Removed in 2.0.** The same codes as `geocodes["UGC"]` on every NWS alert, and the URIs were a fixed prefix on them. See [Stability](#stability). |
 | `is_marine` | `bool` | Present **only when true**. Absence means "not marine". |
+| `distance_km` | `float` | Kilometres from the entry's position to the nearest edge of the alert's area, to one decimal. `0.0` means the alert applies at the position. Present only where the provider places alerts against the position, which today is an NWS entry in local mode, and absent on an alert it could not place: treat that one as possibly at the position. |
 
 Full `geometry` is **never** an attribute — see below.
 
@@ -332,6 +335,12 @@ card:
 
 Its `active` / `upcoming` attributes split the total on `onset`, so a card can
 show "2 now, 1 later" without walking every entity.
+
+An NWS entry in local mode holds every alert within a radius of its position.
+There `alert_count` is still the alerts that apply at the position, and
+`nearby_alert_count` and `alert_count_within_radius` count the rest and the
+whole. All three carry the same two attributes. For one alert, read
+`distance_km`.
 
 ---
 

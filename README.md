@@ -41,6 +41,9 @@ holds the field evidence behind it, one page per finding.
 | **TWC** | U.S. Tsunami Warning Centers (NTWC Palmer, PTWC Honolulu) | Tsunami warnings, advisories, watches and information statements for Alaska, BC and the U.S. West Coast; the U.S. East and Gulf coasts; Hawaii; Guam and the Northern Marianas; American Samoa; Puerto Rico and the U.S. Virgin Islands | Region |
 
 GPS and tracker modes keep only alerts whose affected area contains the point.
+An NWS entry with [local mode](#nws-local-mode) on is the exception: it does
+not send the point, keeps every alert within a radius, and says how far each
+one is.
 GeoSphere resolves the point to its municipality itself, and the alert's
 polygon is that municipality.
 The Australian feeds have no GPS mode: most of their alerts are a location
@@ -128,6 +131,10 @@ Per provider:
 | Feed source | ECCC, WMO | ECCC: which NAAD GeoRSS host serves polling and backfill. `auto` (default) fetches both hosts and unions them. `alertready` or `pelmorex` pins one. WMO: `auto` (default) reads the feed the weather service publishes itself, and merges in the SWIC mirror where it still answers. SWIC retired the mirror for all but `cn-cma-xx` and `au-bom-en` in October 2026, so a mirror that keeps answering 404 is only re-checked every 30 minutes. `mirror` or `authority` reads one only. Both feeds are revalidated with conditional GETs, and an authority index over 256 KB (`cn-cma-xx`'s is ~950 KB) is re-read every 30 minutes with its last link list standing in between, so a country-wide entry no longer downloads a megabyte a poll. |
 | Event types | GDACS | Which hazards to track. All by default. Applied before any geometry is fetched, so narrowing it also cuts fetch cost. |
 | Minimum alert level | GDACS, AU | GDACS: `Green`, `Orange` (default) or `Red`, on GDACS's own impact scale. The entity state derives from it too: Green → `minor`, Orange → `severe`, Red → `extreme`. AU: `All` (default), `Advice`, `Watch and Act` or `Emergency Warning` on the Australian Warning System; `All` also keeps the informational tiers below the ladder (planned burns, incidents with no warning). |
+| Do not send coordinates to NWS | NWS, GPS and tracker entries | Ask NWS about the forecast zones around an offset position instead of the entry's own, and work out on this system which alerts apply. Default off. Also offered when the entry is created. See [NWS local mode](#nws-local-mode). |
+| Alert radius | NWS with local mode on | How far from the position an alert may be and still be delivered. Default 100 km (62 miles). No upper limit. |
+| Movement before the request is recalculated | NWS with local mode on, tracker entries | How far the tracker may move, as a percentage of the radius, before the zones asked about are calculated again. Never less than 8 km (5 miles). Default 50. It does not change which alerts are delivered. |
+| Remember the offset used at each place | NWS with local mode on, tracker entries | Default on: a place visited again is asked about through the same offset position as before. Off keeps only the offset in use. |
 | Exclude marine alerts | NWS, ECCC | Drop alerts carrying a marine zone code. Default off. |
 | Include test messages | All but GDACS and GeoSphere | Keep alerts the source marks `Test` or `Exercise`, for running an automation end to end against a scheduled drill. Default off: CAP says a test is to be disregarded by every recipient, so they are dropped before they can become entities or fire triggers. Drafts and system messages are always dropped. Tasmania is the exception and is always kept in full, since TasALERT marks real smoke alerts `Test`. The alert's `status` attribute tells them apart. |
 | Area codes (prefix match) | All but GDACS, BBK, AU and TWC | Keep only alerts whose area codes start with one of the listed prefixes (`13,37`). See [Area-code narrowing](#area-code-narrowing). |
@@ -163,6 +170,62 @@ picker, notably WMO's `cn-cma-xx`, where `13` cuts a country-wide entry from
 about 234 alerts to 28. Code lengths vary within a scheme, so prefer the
 leading digits over a full code.
 
+#### NWS local mode
+
+An NWS entry located by coordinates or by a tracker normally sends its
+position to NWS on every poll (`alerts/active?point=<lat>,<lon>`). With **Do
+not send coordinates to NWS** on, it never does:
+
+1. The entry draws an offset position: a random bearing, and a distance
+   between 15% and 35% of the radius, or between 24 and 56 km (15 and 35
+   miles) where that is larger.
+2. Each poll asks NWS about every zone around the offset position, out to the
+   radius plus the largest offset that could have been drawn
+   (`alerts/active?zone=<codes>`, at most 300 zones per request, the codes
+   sorted). At the default radius that is one
+   request for active alerts and one for cancellations, as for any NWS entry.
+   Around 160 km it is two of each where zones are dense.
+3. The replies are placed against the real position on this system. Alerts
+   beyond the radius are dropped. The rest become entities, each with its
+   distance.
+
+The offset stays as drawn while the position stays within the hold distance
+(for a tracker, the movement setting above; a fixed location never moves), and
+with remembering on a place visited again gets the offset it had before. A new
+draw for the same place would let the requests be averaged back to the
+position.
+
+What changes for the entry:
+
+- It holds every alert within the radius, not only those for the point. The
+  count sensors split them (see [Entities](#entities)), and each alert carries
+  `distance_km`: `0` where it applies at the position.
+- The alerts that apply at the position are meant to be exactly those
+  `point=` returns. `scripts/nws_zone_parity.py` compares the two against the
+  live service.
+- Outside NWS coverage the entry has no alerts and asks nothing. A tracker that
+  jumps out of coverage in one step while alerts are held is answered for the
+  last position inside it for 15 minutes, so a bad fix does not end them.
+- It never falls back to sending the point. If the zone data is missing or a
+  request fails, the poll fails and the entry is unavailable until the next.
+
+It needs the NWS zone data on this system, as the file
+`.storage/cap_alerts.nws_zones.jsonl.gz`: 3.7 MB, 11,651 zones, built from the
+NWS shapefiles with `scripts/build_zone_dataset.py`. The file is checked
+against a pinned SHA-256 and refused if it differs. This version does not
+download it, so it has to be put there by hand, and without it the option
+cannot be turned on.
+
+What NWS still sees: the address the requests come from, and a list of zones
+centred on the offset position. That position can be estimated from the list,
+and the entry is somewhere in a ring around it, 24 to 56 km away at the
+default radius. A wider radius asks about more zones: it costs more requests
+per poll and larger replies, and the whole country is 39 requests.
+
+The offsets are kept in `.storage/cap_alerts.<entry_id>.nws_locks`, with the
+positions they were drawn for. The file is readable by the Home Assistant user
+only, is part of a Home Assistant backup, and is removed with the entry.
+
 ## Entities
 
 Every entry produces one device, named `CAP Alerts <PROVIDER>`, grouping:
@@ -171,6 +234,8 @@ Every entry produces one device, named `CAP Alerts <PROVIDER>`, grouping:
 |---|---|---|
 | `sensor.cap_alerts_<provider>_cap_alert_<event>_<hash>` | `minor`, `moderate`, `severe`, `extreme` or `unknown` | One per active alert. Created and removed dynamically each poll. |
 | `sensor.cap_alerts_<provider>_alert_count` | number of alerts | Attributes `active` and `upcoming` split the total on whether `onset` has passed. |
+| `sensor.cap_alerts_nws_nearby_alert_count` | number of alerts | NWS [local mode](#nws-local-mode) only. Alerts within the radius that do not apply at the position. `alert_count` is then the alerts that do, which is what it counts for every other entry. Same `active` and `upcoming` attributes. In local mode both are unknown between a restart and the first poll. |
+| `sensor.cap_alerts_nws_alert_count_within_radius` | number of alerts | NWS local mode only. Both together: every alert the entry holds. |
 | `sensor.cap_alerts_<provider>_last_updated` | ISO timestamp | When the alert set last changed: an alert issued, updated or ended. Kept across a restart. Not the last poll: that is the count sensor's `last_reported` in templates and the recorder (the REST and websocket state keep the value from its last real change), or `last_success` in the diagnostics download; a failed poll makes the entry unavailable. |
 | `button.cap_alerts_<provider>_refresh` | — | Fetch now, without waiting for the next poll. |
 | `binary_sensor.cap_alerts_eccc_real_time_stream` | `on` / `off` | NAAD socket connected. ECCC with streaming on only. |
@@ -353,12 +418,18 @@ diagnostics**. Attach it to a bug report instead of a debug log. It reports:
 - when the last update succeeded, when one last failed, and with what error
 - alert counts plus a per-alert lifecycle row, capped at 25 rows
 - active filters and the resolved language
+- for an NWS entry in local mode, what the last poll did, in counts
 - which per-source convention row is in effect
 
 GPS coordinates, the tracker entity, and the MeteoAlarm country source are
 redacted everywhere they appear, including inside provider URLs and in the
 last failure message. Alert text and geometry are omitted. The file is safe to
 paste into a public issue.
+
+For an NWS entry in local mode the list of zones asked about is redacted as
+well, and so is any zone code in the last failure message. The per-alert rows
+still carry each alert's area codes, which for such an entry are the areas
+within its radius.
 
 ## Removal
 
@@ -368,9 +439,12 @@ paste into a public issue.
 2. Uninstall via HACS, or delete `custom_components/cap_alerts/`.
 3. Restart Home Assistant.
 
-The only file the integration writes is `.storage/cap_alerts.<entry_id>`, the
-per-entry restart record (lifecycle fields, no alert text), and deleting the
-entry removes it. Recorder history for past alert entities ages out under your
+The integration writes `.storage/cap_alerts.<entry_id>`, the per-entry restart
+record (lifecycle fields, no alert text), and for an NWS entry in
+[local mode](#nws-local-mode) `.storage/cap_alerts.<entry_id>.nws_locks`.
+Deleting the entry removes both. The NWS zone data file,
+`.storage/cap_alerts.nws_zones.jsonl.gz`, is one you placed: delete it yourself
+if no entry uses local mode any more. Recorder history for past alert entities ages out under your
 `recorder` purge policy.
 
 ## Provider notes
