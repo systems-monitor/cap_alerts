@@ -99,6 +99,9 @@ _HALVING_REMEMBERED = timedelta(hours=24)
 _OUT_OF_REACH_HOLD = timedelta(minutes=15)
 # The widest circle the zone lookup accepts.
 _WIDEST_KM = 100_000.0
+# The radius has no upper limit. No two places on Earth are farther apart
+# than this, so a larger radius reaches nothing more and is read as this one.
+_EVERYWHERE_KM = 20_000.0
 
 
 # What reading a record that is not shaped as an alert can raise.
@@ -718,7 +721,9 @@ class NWSProvider:
         return _LocalPoll(
             lat=position[0],
             lon=position[1],
-            radius_km=_setting(options, CONF_RADIUS_KM, DEFAULT_RADIUS_KM),
+            radius_km=min(
+                _setting(options, CONF_RADIUS_KM, DEFAULT_RADIUS_KM), _EVERYWHERE_KM
+            ),
             hysteresis_pct=(
                 _setting(options, CONF_HYSTERESIS_PCT, DEFAULT_HYSTERESIS_PCT)
                 if tracker

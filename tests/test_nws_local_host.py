@@ -17,21 +17,29 @@ whole to what the parts promise separately:
 
 from __future__ import annotations
 
+import itertools
 import json
+import random
 import threading
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
 )
 
-from custom_components.cap_alerts.providers import ProviderError, nws_zone_data
+from custom_components.cap_alerts.providers import (
+    ProviderError,
+    nws_offset,
+    nws_zone_data,
+)
 from custom_components.cap_alerts.providers.nws import NWSProvider
 from custom_components.cap_alerts.providers.nws_local import NWSLocalHost, local_mode
 from custom_components.cap_alerts.providers.nws_lock_data import (
@@ -188,33 +196,53 @@ async def test_an_entry_in_local_mode_sets_up_and_never_asks_by_point(
     assert document["data"]["current"] == 0
 
 
-async def test_a_restart_asks_what_was_asked_before_it(hass, storage, dataset, service):
+async def test_a_restart_asks_what_was_asked_before_it(
+    hass, storage, dataset, service, monkeypatch
+):
     """The point of keeping the records. Unloaded and set up again, the
     entry takes up the record it made and names the same zones. With the
-    file gone it draws again, and what it asks is different: that is what a
-    restart would cost without the file."""
+    file gone the place is drawn again, with another offset: that is what
+    a restart would cost without the file.
+
+    The draws are made from known seeds here. Two draws left to chance name
+    the same zones on this coarse lattice about once in 150 times, and a
+    test must not depend on that.
+    """
+    seeds = itertools.count(1)
+    monkeypatch.setattr(
+        nws_offset,
+        "secrets",
+        SimpleNamespace(SystemRandom=lambda: random.Random(next(seeds))),
+    )
+
+    def record() -> list[float]:
+        document = json.loads(_lock_file(storage, entry).read_text())
+        assert len(document["data"]["records"]) == 1
+        return document["data"]["records"][0]
+
     entry = _entry(hass)
     await _set_up(hass, entry)
     first = service.shape()[0]
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
-    assert _lock_file(storage, entry).exists()  # written at unload, no delay
+    drawn = record()  # written at unload, no delay
     service.urls.clear()
     await _set_up(hass, entry)
 
     assert service.shape()[0] == first
-    assert (
-        len(json.loads(_lock_file(storage, entry).read_text())["data"]["records"]) == 1
-    )
+    assert record() == drawn
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
     _lock_file(storage, entry).unlink()
-    service.urls.clear()
     await _set_up(hass, entry)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
 
-    assert service.shape()[0] != first
+    again = record()
+    assert again[:2] == drawn[:2]  # the same place
+    assert again[3:5] != drawn[3:5]  # through another offset and bearing
 
 
 async def test_without_the_dataset_the_entry_is_not_ready_and_nothing_is_sent(
@@ -356,6 +384,40 @@ async def test_with_remembering_off_the_entry_keeps_only_the_record_in_force(
 
     after = json.loads(_lock_file(storage, entry).read_text())["data"]["records"]
     assert [record[:6] for record in after] == [kept[2][:6]]
+
+
+async def test_switching_the_option_on_in_the_form_stops_the_requests_by_point(
+    hass, storage, dataset, monkeypatch
+):
+    """The whole path a user takes: an entry that asks by point, the options
+    form, the option switched on, the reload that follows, and from then on
+    requests by zone list only."""
+    asked: list[str] = []
+
+    async def page(_provider, _session, url, *, user_agent=None):
+        asked.append(url)
+        return {"type": "FeatureCollection", "features": []}
+
+    monkeypatch.setattr(NWSProvider, "_fetch_page", page)
+    entry = _entry(hass, local_zones=False)
+    await _set_up(hass, entry)
+    assert asked and all("point=40.25,-74.25" in url for url in asked)
+
+    asked.clear()
+    form = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"], user_input={"local_zones": True, "radius": 100}
+    )
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.runtime_data.provider.local is not None
+    assert asked
+    for url in asked:
+        assert "zone=" in url
+        assert "point" not in url
+        assert "40.25" not in url
 
 
 async def test_a_damaged_lock_file_does_not_stop_the_entry(

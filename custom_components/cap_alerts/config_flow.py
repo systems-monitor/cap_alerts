@@ -43,8 +43,10 @@ from .providers import get_provider
 from .schema import vol
 
 # Providers that add fields to the options form, in the order the setup menu
-# offers them. A provider absent here (NWS) has nothing beyond the shared
-# polling fields.
+# offers them. A provider absent here has nothing beyond the shared polling
+# fields. NWS is absent and adds its local-mode fields below: they are shown
+# in the instance's unit of length, which this table's functions are not
+# given.
 _OPTIONS_SCHEMAS: dict[str, Callable[[ConfigEntry], OptionsSchema]] = {
     "eccc": eccc.options_schema,
     "meteoalarm": meteoalarm.options_schema,
@@ -67,6 +69,7 @@ _OPTIONS_VALIDATORS: dict[
     str,
     Callable[[HomeAssistant, ConfigEntry, Mapping[str, Any]], Awaitable[str | None]],
 ] = {
+    "nws": nws.async_validate_options,
     "wmo": wmo.async_validate_options,
 }
 
@@ -172,6 +175,9 @@ class CAPAlertsOptionsFlowHandler(OptionsFlow):
                     not event_types or set(event_types) == set(GDACS_EVENT_TYPES)
                 ):
                     data.pop(CONF_GDACS_EVENT_TYPES)
+                # NWS local mode (#316): the form's radius is in the
+                # instance's unit of length and is stored in kilometres.
+                nws.store_local_options(self.hass, data)
                 return self.async_create_entry(title="", data=data)
 
         schema: OptionsSchema = {
@@ -190,6 +196,8 @@ class CAPAlertsOptionsFlowHandler(OptionsFlow):
         provider_schema = _OPTIONS_SCHEMAS.get(provider or "")
         if provider_schema is not None:
             schema.update(provider_schema(self.config_entry))
+        if provider == "nws":
+            schema.update(nws.local_options_schema(self.hass, self.config_entry))
 
         # Marine-alert exclusion is only meaningful for providers that classify
         # marine zones (NWS UGC prefixes, ECCC CLC "00…"). Asked of the

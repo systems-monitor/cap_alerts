@@ -447,6 +447,26 @@ async def test_a_fixed_location_has_no_hold_and_a_tracker_never_less_than_the_mi
         assert len(provider.local.locks) == 1  # looking did not make another
 
 
+@pytest.mark.parametrize("radius", [20_000.0, 25_000, 1e9, float("inf")])
+async def test_a_radius_beyond_the_whole_earth_is_the_whole_earth(
+    lattice, monkeypatch, radius
+):
+    """The radius has no upper limit. No two places are farther apart than
+    20,000 km, so a wider one reaches nothing more: it must not fail the
+    entry, and it returns every alert there is."""
+    pool = _everywhere()
+    service = _NWS(pool)
+
+    alerts = await _poll(
+        _provider(lattice),
+        service,
+        monkeypatch,
+        options={**_LOCAL, "radius_km": radius},
+    )
+
+    assert len(alerts) == len(pool)
+
+
 async def test_the_defaults_are_100_km_and_50_percent(lattice, monkeypatch):
     provider = _provider(lattice)
 
@@ -903,7 +923,6 @@ async def test_a_dataset_that_cannot_be_loaded_fails_the_poll_and_sends_nothing(
         (_TRACKER, {**_LOCAL, "radius_km": -1.0}, "is not usable"),
         (_TRACKER, {**_LOCAL, "radius_km": 10**400}, "radius_km is not a usable"),
         (_TRACKER, {**_LOCAL, "hysteresis_pct": -(10**400)}, "hysteresis_pct is not"),
-        (_TRACKER, {**_LOCAL, "radius_km": float("inf")}, "is not usable"),
         (_TRACKER, {**_LOCAL, "radius_km": float("nan")}, "is not usable"),
         (_TRACKER, {**_LOCAL, "hysteresis_pct": 101.0}, "is not usable"),
         (

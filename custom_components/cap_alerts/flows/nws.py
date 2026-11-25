@@ -2,14 +2,37 @@
 
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Mapping
 from typing import Any
 
-from homeassistant.config_entries import ConfigFlowResult
+from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
+from homeassistant.const import PERCENTAGE, UnitOfLength
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+)
 
-from ..const import CONF_GPS_LOC, CONF_PROVIDER, CONF_TRACKER_ENTITY, CONF_ZONE_ID
+from ..const import (
+    CONF_GPS_LOC,
+    CONF_HYSTERESIS_PCT,
+    CONF_LOCAL_ZONES,
+    CONF_PROVIDER,
+    CONF_RADIUS_KM,
+    CONF_REMEMBER_LOCKS,
+    CONF_TRACKER_ENTITY,
+    CONF_ZONE_ID,
+    DEFAULT_HYSTERESIS_PCT,
+    DEFAULT_RADIUS_KM,
+)
+from ..providers.nws_offset import MILE_KM
+from ..providers.nws_zone_data import ZoneDataUnavailableError, async_get_zone_data
 from ..schema import vol
 from .common import (
+    OptionsSchema,
     ScopedEntryFlowMixin,
     _gps_schema,
     _home_gps,
@@ -186,3 +209,122 @@ class NWSFlowMixin(ScopedEntryFlowMixin):
                 default=entry.data.get(CONF_TRACKER_ENTITY, "")
             ),
         )
+
+
+# ---------------------------------------------------------------------------
+# Options: local mode (#316)
+# ---------------------------------------------------------------------------
+
+# The radius as the form shows it, in the instance's unit of length. It is
+# stored as ``radius_km``: every distance in the code is in kilometres.
+CONF_RADIUS = "radius"
+
+# Who holds the zone dataset while an options form checks that it can be used.
+_OPTIONS_HOLDER = "options-flow"
+
+
+def _in_miles(hass: HomeAssistant) -> bool:
+    return hass.config.units.length_unit == UnitOfLength.MILES
+
+
+def _stored_number(options: Mapping[str, Any], key: str, default: float) -> float:
+    """A stored number, or the default when what is stored is not one."""
+    value = options.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return float(value) if math.isfinite(value) else default
+
+
+def local_options_schema(hass: HomeAssistant, entry: ConfigEntry) -> OptionsSchema:
+    """The local-mode fields, for an entry located by coordinates.
+
+    An entry configured by zone already asks by zone and gets none. A fixed
+    location does not move, so it has no hysteresis and one lock record, and
+    is not asked about either.
+    """
+    data, options = entry.data, entry.options
+    if data.get(CONF_ZONE_ID) or not (
+        data.get(CONF_GPS_LOC) or data.get(CONF_TRACKER_ENTITY)
+    ):
+        return {}
+    miles = _in_miles(hass)
+    radius_km = _stored_number(options, CONF_RADIUS_KM, DEFAULT_RADIUS_KM)
+    schema: OptionsSchema = {
+        vol.Optional(
+            CONF_LOCAL_ZONES, default=bool(options.get(CONF_LOCAL_ZONES, False))
+        ): bool,
+        vol.Optional(
+            CONF_RADIUS,
+            default=round(radius_km / MILE_KM if miles else radius_km, 1),
+        ): NumberSelector(
+            NumberSelectorConfig(
+                min=0,
+                step="any",
+                mode=NumberSelectorMode.BOX,
+                unit_of_measurement=(
+                    UnitOfLength.MILES if miles else UnitOfLength.KILOMETERS
+                ),
+            )
+        ),
+    }
+    if data.get(CONF_TRACKER_ENTITY):
+        schema[
+            vol.Optional(
+                CONF_HYSTERESIS_PCT,
+                default=_stored_number(
+                    options, CONF_HYSTERESIS_PCT, DEFAULT_HYSTERESIS_PCT
+                ),
+            )
+        ] = NumberSelector(
+            NumberSelectorConfig(
+                min=0,
+                max=100,
+                step=1,
+                mode=NumberSelectorMode.BOX,
+                unit_of_measurement=PERCENTAGE,
+            )
+        )
+        schema[
+            vol.Optional(
+                CONF_REMEMBER_LOCKS,
+                default=bool(options.get(CONF_REMEMBER_LOCKS, True)),
+            )
+        ] = bool
+    return schema
+
+
+def store_local_options(hass: HomeAssistant, data: dict[str, Any]) -> None:
+    """Turn the form's radius into the stored one, in kilometres."""
+    radius = data.pop(CONF_RADIUS, None)
+    if radius is not None:
+        data[CONF_RADIUS_KM] = round(
+            float(radius) * MILE_KM if _in_miles(hass) else float(radius), 3
+        )
+
+
+async def async_validate_options(
+    hass: HomeAssistant, entry: ConfigEntry, user_input: Mapping[str, Any]
+) -> str | None:
+    """Refuse a radius that is not one, and local mode without its dataset.
+
+    Local mode never falls back to asking by point, so an entry switched to
+    it without the zone data file would fail every poll. The file is read
+    here, as the entry will read it, and let go of again.
+    """
+    radius = user_input.get(CONF_RADIUS)
+    if radius is not None and (
+        isinstance(radius, bool)
+        or not isinstance(radius, (int, float))
+        or not math.isfinite(radius)
+        or radius < 0
+    ):
+        return "invalid_radius"
+    if user_input.get(CONF_LOCAL_ZONES):
+        zone_data = async_get_zone_data(hass)
+        try:
+            await zone_data.async_acquire(_OPTIONS_HOLDER)
+        except ZoneDataUnavailableError:
+            return "zone_data_unavailable"
+        finally:
+            zone_data.release(_OPTIONS_HOLDER)
+    return None
