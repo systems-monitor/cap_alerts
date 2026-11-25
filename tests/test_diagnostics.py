@@ -16,6 +16,7 @@ builds fine and then fails to serialize.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -83,6 +84,7 @@ class _StubCoordinator:
         authority_index=None,
         seeded_at_boot=0,
         last_saved=None,
+        local_state=None,
     ) -> None:
         # What the restart restore reports (issue #350).
         self.seeded_at_boot = seeded_at_boot
@@ -90,8 +92,11 @@ class _StubCoordinator:
         self.data = {a.id: a for a in (alerts or [])}
         # What the WMO provider exposes once its registry read succeeded; the
         # other providers have no such attribute and the payload reads None.
+        # And what an NWS provider in local mode reports (#316).
         self.provider = SimpleNamespace(
-            authority_feed_url=authority_feed_url, authority_index=authority_index
+            authority_feed_url=authority_feed_url,
+            authority_index=authority_index,
+            local_state=local_state,
         )
         self.geometry_store = geometry_store or GeometryStore()
         self._resolved_config = resolved_config
@@ -525,6 +530,102 @@ async def test_gps_coordinates_appear_nowhere_in_the_dump(hass):
     # alone would still leak it through the endpoint.
     assert payload["source"]["endpoints"][0].endswith(f"point={REDACTED}")
     assert "40.7128" not in json.dumps(payload)
+
+
+async def test_a_local_mode_entry_reports_a_zone_question_and_no_zones(hass):
+    """It asks NWS by a list of zones, not by point, and the dump says so.
+    The list is the position to within the offset, so it is replaced."""
+    state = {
+        "position": "in_coverage",
+        "zone_lists": 2,
+        "unreadable_records": 0,
+        "lists_shortened": False,
+        "alerts_in_area_asked": 9,
+        "alerts_placed": {"at_position": 1, "nearby": 6, "unplaced": 0},
+        "lock_records": 3,
+    }
+    entry = _entry(
+        {CONF_PROVIDER: "nws", CONF_GPS_LOC: "40.7128,-74.006"},
+        {"local_zones": True, "radius_km": 100.0},
+        local_state=state,
+    )
+
+    payload = await _payload(hass, entry)
+
+    endpoints = payload["source"]["endpoints"]
+    assert len(endpoints) == 2
+    assert all(url.endswith(f"zone={REDACTED}") for url in endpoints)
+    assert "point=" not in json.dumps(payload)
+    local = payload["source"]["local_mode"]
+    assert {key: local[key] for key in state} == state
+    # No entry has asked for the dataset in this test, so none is loaded.
+    assert local["zone_dataset"] == {
+        "loaded": False,
+        "sha256": None,
+        "release_date": None,
+    }
+    assert payload["entry"]["options"]["local_zones"] is True
+    assert "40.7128" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        pytest.param(
+            "nws: Cannot reach https://api.weather.gov/alerts/active"
+            "?zone=NYZ072,NYC061,NJZ006",
+            id="a quoted URL",
+        ),
+        pytest.param(
+            "nws: bad URL https://api.weather.gov/alerts/active"
+            "?zone=NYZ072%2CNYC061%2Cnjz006",
+            id="a quoted URL, encoded",
+        ),
+        pytest.param(
+            "NWS API returned https://api.weather.gov/problems/BadRequest: "
+            "NYZ072 is not a zone",
+            id="the service naming a zone",
+        ),
+    ],
+)
+async def test_a_local_mode_failure_message_cannot_name_a_zone(hass, said):
+    """What a local-mode entry asks is a list of zones around its position.
+    A library quoting the URL, or NWS naming the zone it refused, would put
+    part of that list into the download."""
+    entry = _entry(
+        {CONF_PROVIDER: "nws", CONF_GPS_LOC: "40.7128,-74.006"},
+        {"local_zones": True},
+        local_state={"position": "in_coverage"},
+        failure_error=said,
+        success=False,
+    )
+
+    error = (await _payload(hass, entry))["update"]["last_failure_error"]
+
+    assert REDACTED in error and error.startswith(said[:8])
+    assert not re.search(r"(?i)[a-z]{2}[cz]\d{3}", error)
+
+
+async def test_an_entry_configured_by_zone_keeps_its_zone_in_a_failure(hass):
+    """The zone is that entry's stated scope and is in the download already."""
+    said = "NWS API returned NotFound: OHZ049 is not a zone"
+    entry = _entry(
+        {CONF_PROVIDER: "nws", CONF_ZONE_ID: "OHZ049"},
+        failure_error=said,
+        success=False,
+    )
+
+    assert (await _payload(hass, entry))["update"]["last_failure_error"] == said
+
+
+async def test_an_entry_not_in_local_mode_reports_no_local_mode(hass):
+    by_point = _entry({CONF_PROVIDER: "nws", CONF_GPS_LOC: "40.7128,-74.006"})
+    elsewhere = _entry({CONF_PROVIDER: "eccc", CONF_PROVINCE: "ON"})
+
+    for entry in (by_point, elsewhere):
+        assert (await _payload(hass, entry))["source"]["local_mode"] is None
+    # And asking for the block made no dataset holder for them.
+    assert "nws_zone_data" not in hass.data.get(DOMAIN, {})
 
 
 async def test_the_last_failure_message_cannot_carry_the_coordinates(hass):

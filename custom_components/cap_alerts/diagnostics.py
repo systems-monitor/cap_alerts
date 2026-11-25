@@ -18,7 +18,11 @@ ends up in a public issue. GPS coordinates, the tracker entity and the
 MeteoAlarm country-source entity are redacted wherever they appear, including
 inside a provider endpoint built from them and in the last failure message,
 which is scrubbed of anything shaped like a coordinate pair before it is
-reported. Credential keys go through the same list even though no shipped
+reported. An NWS entry in local mode (#316) asks by a list of zones worked out
+around an offset position; the list is replaced too, and what the mode did is
+reported as counts.
+
+Credential keys go through the same list even though no shipped
 provider authenticates today — the first one that does should not have to
 remember this file exists.
 
@@ -88,6 +92,7 @@ from .normalize import count_by_onset
 from .providers.eccc import resolve_feed_urls
 from .providers.meteoalarm import METEOALARM_FEED_URL
 from .providers.nws import NWS_ALL_BASE, NWS_API_BASE
+from .providers.nws_zone_data import async_get_zone_data
 from .providers.wmo import wmo_feed_urls
 
 if TYPE_CHECKING:
@@ -154,6 +159,11 @@ async def async_get_config_entry_diagnostics(
     alerts = list((coordinator.data or {}).values())
     active, upcoming = count_by_onset(alerts, datetime.now(timezone.utc))
     entity_ids = _entity_ids(hass, entry, provider)
+    # What an NWS entry in local mode did on its last poll (#316), as the
+    # provider reports it: ``None`` for every other entry.
+    local_state: dict[str, Any] | None = getattr(
+        coordinator.provider, "local_state", None
+    )
 
     return {
         "entry": {
@@ -182,12 +192,17 @@ async def async_get_config_entry_diagnostics(
                 # provider on its first poll; read, never resolved here, so a
                 # diagnostics download stays off the network.
                 authority_url=getattr(coordinator.provider, "authority_feed_url", None),
+                local_zones=local_state is not None,
             ),
             "feed_source": _feed_source(provider, options),
             # How the WMO authority index is being read (issues #304/#309):
             # its size, and the slower cadence a heavy one takes. ``None``
             # for every other provider and before the first read.
             "authority_index": getattr(coordinator.provider, "authority_index", None),
+            # NWS local mode (#316): what was asked and how the replies were
+            # placed, in counts, and which zone dataset placed them. ``None``
+            # for an entry that is not in local mode.
+            "local_mode": _local_mode(hass, local_state),
         },
         # Whether the polygons behind this entry's refs are still in the
         # store (issue #197): has_geometry on an alert row is the ref, and a
@@ -206,7 +221,9 @@ async def async_get_config_entry_diagnostics(
             "last_change": _iso(coordinator.last_change_time),
             "last_failure": _iso(coordinator.last_update_failure_time),
             "last_failure_error": _scrub_location(
-                coordinator.last_update_failure, resolved_config
+                coordinator.last_update_failure,
+                resolved_config,
+                zone_codes=local_state is not None,
             ),
             "interval_seconds": (
                 coordinator.update_interval.total_seconds()
@@ -284,6 +301,7 @@ def _endpoints(
     options: Mapping[str, Any],
     *,
     authority_url: str | None = None,
+    local_zones: bool = False,
 ) -> list[str]:
     """The upstream URLs this entry's next fetch would use.
 
@@ -292,9 +310,11 @@ def _endpoints(
     there the coordinates are replaced rather than reproduced. ``authority_url`` is the
     WMO authority feed as the provider resolved it, ``None`` before its first
     successful registry read, when the list is the mirror alone.
+    ``local_zones`` is whether an NWS entry is in local mode, where the
+    question is a list of zones and not the point.
     """
     if provider == "nws":
-        return _nws_endpoints(config)
+        return _nws_endpoints(config, local_zones=local_zones)
     if provider == "eccc":
         return [url for _source, url in resolve_feed_urls(options)]
     if provider == "meteoalarm":
@@ -334,7 +354,16 @@ _COORDINATE_PAIR = re.compile(r"-?\d{1,3}\.\d+\s*,\s*-?\d{1,3}\.\d+")
 _COORDINATE_PARAM = re.compile(r"\b(lat|lon)=-?\d{1,3}(?:\.\d+)?")
 
 
-def _scrub_location(text: str | None, config: Mapping[str, Any]) -> str | None:
+# An NWS zone or county code, or a list of them as a request carries one
+# (``NYZ072,NYC061``, the comma plain or percent-encoded).
+_ZONE_CODES = re.compile(
+    r"\b[A-Z]{2}[CZ]\d{3}(?:(?:,|%2C)\s*[A-Z]{2}[CZ]\d{3})*\b", re.IGNORECASE
+)
+
+
+def _scrub_location(
+    text: str | None, config: Mapping[str, Any], *, zone_codes: bool = False
+) -> str | None:
     """The last failure message with any coordinates or location entity taken out.
 
     The providers keep coordinates out of their messages, but the field holds
@@ -344,6 +373,12 @@ def _scrub_location(text: str | None, config: Mapping[str, Any]) -> str | None:
     the first layer still cannot carry the user's position into an issue. The
     tracker and country-source entity ids go too: an id often carries a
     person's name (#386).
+
+    ``zone_codes`` is set for an NWS entry in local mode (#316). What it asks
+    NWS is a list of zones around its position, so there a zone code in a
+    message, from a quoted URL or from the service naming the zone it
+    refused, says roughly where the entry is. An entry configured by zone
+    keeps its codes: the zone is its stated scope.
     """
     if not text:
         return text
@@ -357,21 +392,51 @@ def _scrub_location(text: str | None, config: Mapping[str, Any]) -> str | None:
         if value := config.get(key):
             text = text.replace(str(value), REDACTED)
     text = _COORDINATE_PAIR.sub(REDACTED, text)
-    return _COORDINATE_PARAM.sub(lambda m: f"{m.group(1)}={REDACTED}", text)
+    text = _COORDINATE_PARAM.sub(lambda m: f"{m.group(1)}={REDACTED}", text)
+    return _ZONE_CODES.sub(REDACTED, text) if zone_codes else text
 
 
-def _nws_endpoints(config: Mapping[str, Any]) -> list[str]:
-    """NWS active-alerts and cancellation URLs, with any point scope redacted."""
+def _nws_endpoints(
+    config: Mapping[str, Any], *, local_zones: bool = False
+) -> list[str]:
+    """NWS active-alerts and cancellation URLs, with any point scope redacted.
+
+    An entry in local mode (#316) asks by a list of zones around an offset
+    position. The list is replaced as the point is: it is the position to
+    within the offset, and this file is pasted into public issues.
+    """
     if config.get(CONF_ZONE_ID):
         scope = f"zone={config[CONF_ZONE_ID]}"
     elif config.get(CONF_GPS_LOC):
-        scope = f"point={REDACTED}"
+        scope = f"zone={REDACTED}" if local_zones else f"point={REDACTED}"
     else:
         return []
     return [
         f"{NWS_API_BASE}?{scope}",
         f"{NWS_ALL_BASE}?message_type=cancel&{scope}",
     ]
+
+
+def _local_mode(
+    hass: HomeAssistant, state: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """An NWS local-mode entry's last poll, and the dataset that placed it.
+
+    The provider's own facts are counts (see ``NWSProvider.local_state``).
+    The dataset is named by its checksum and release date, which are the
+    same for every installation.
+    """
+    if state is None:
+        return None
+    dataset = async_get_zone_data(hass)
+    return {
+        **state,
+        "zone_dataset": {
+            "loaded": dataset.loaded,
+            "sha256": dataset.sha256,
+            "release_date": dataset.release_date,
+        },
+    }
 
 
 def _resolved_changes(

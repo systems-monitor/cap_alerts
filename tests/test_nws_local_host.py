@@ -21,7 +21,7 @@ import itertools
 import json
 import random
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -36,6 +36,7 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
+from custom_components.cap_alerts import diagnostics
 from custom_components.cap_alerts.providers import (
     ProviderError,
     nws_offset,
@@ -456,6 +457,34 @@ async def test_a_damaged_lock_file_does_not_stop_the_entry(
 # ---------------------------------------------------------------------------
 
 
+def _leaves(payload: Any) -> tuple[list[float], str]:
+    """Every number in a diagnostics payload, and every key and string in
+    it but the timestamps, as one text."""
+    numbers: list[float] = []
+    words: list[str] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                words.append(str(key))
+                walk(inner)
+        elif isinstance(value, (list, tuple)):
+            for inner in value:
+                walk(inner)
+        elif isinstance(value, bool) or value is None:
+            return
+        elif isinstance(value, (int, float)):
+            numbers.append(float(value))
+        else:
+            try:
+                datetime.fromisoformat(str(value))
+            except ValueError:
+                words.append(str(value))
+
+    walk(payload)
+    return numbers, "\n".join(words)
+
+
 def _count(hass: HomeAssistant, entry: MockConfigEntry, suffix: str):
     """The state of one of the entry's count sensors, or ``None`` if there is none."""
     entity_id = er.async_get(hass).async_get_entity_id(
@@ -562,6 +591,52 @@ async def test_a_product_without_vtec_is_counted_where_it_is(
     assert distances[0] == 0.0
     # Two squares east: its near edge is three quarters of a degree away.
     assert distances[1] == pytest.approx(63.7, abs=0.5)
+
+
+async def test_the_diagnostics_download_holds_nothing_a_place_could_be_worked_out_from(
+    hass, storage, dataset, service
+):
+    """The download is pasted into public issues. For a local-mode entry it
+    says what the mode did, in counts. It carries no coordinate, no number
+    of the lock record, no distance, and no zone outside the alert rows,
+    which list what NWS published for the area."""
+    entry = _entry(hass)
+    await _set_up(hass, entry)
+    provider = entry.runtime_data.provider
+
+    payload = await diagnostics.async_get_config_entry_diagnostics(hass, entry)
+
+    local = payload["source"]["local_mode"]
+    assert local["position"] == "in_coverage"
+    assert local["zone_lists"] == len(service.asked()) > 0
+    assert local["lock_records"] == 1
+    assert sum(local["alerts_placed"].values()) == len(entry.runtime_data.data)
+    assert local["alerts_placed"]["at_position"] == 1
+    assert local["zone_dataset"] == {
+        "loaded": True,
+        "sha256": next(iter(nws_zone_data.KNOWN_ZONE_DATA)),
+        "release_date": next(iter(nws_zone_data.KNOWN_ZONE_DATA.values())),
+    }
+    assert all(
+        url.endswith("zone=**REDACTED**") for url in payload["source"]["endpoints"]
+    )
+
+    # Timestamps are set aside first: the seconds of one can read like the
+    # start of a coordinate, and this test must not depend on the clock.
+    numbers, text = _leaves(payload)
+    secret = [*_HOME, *provider.local.locks.as_dict()["records"][0]]
+    secret = [abs(value) for value in secret if value != int(value)]
+    assert len(secret) >= 2  # the position, and what the offset was drawn as
+    # A whole number in the download is a setting. Anything else is compared.
+    measured = [abs(n) for n in numbers if n != int(n)]
+    assert not [n for n in measured if any(abs(n - s) < 1e-3 for s in secret)]
+    for value in secret:
+        assert f"{value:.2f}" not in text and f"{value:.4f}" not in text
+    assert "point=" not in text and "distance" not in text
+    # Zone codes appear in the alert rows and nowhere else.
+    rows = payload["alerts"].pop("entries")
+    assert any("NYZ" in json.dumps(row) for row in rows)
+    assert "NYZ" not in json.dumps(payload)
 
 
 async def test_an_entry_that_asks_by_point_has_one_count_and_no_distances(

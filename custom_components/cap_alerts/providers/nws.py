@@ -502,6 +502,14 @@ class NWSProvider:
         # the entry is not in local mode or has not polled yet. Worked out
         # here from the position; it is never sent anywhere.
         self.placement: dict[str, float | None] | None = None
+        # Local mode only, for the diagnostics download: what the last poll
+        # did, as counts and a word for where the position stood. Never a
+        # position, a zone code or anything of a lock record.
+        self._last_poll: dict[str, Any] = {
+            "position": "not_polled",
+            "zone_lists": 0,
+            "unreadable_records": 0,
+        }
 
     @property
     def name(self) -> str:
@@ -591,6 +599,40 @@ class NWSProvider:
         the count at the position, and a distance on every alert.
         """
         return self.local is not None
+
+    @property
+    def local_state(self) -> dict[str, Any] | None:
+        """Local mode's facts for the diagnostics download (#316).
+
+        ``None`` for an entry not in local mode. A diagnostics file is
+        pasted into public issues, so this holds counts and one word for
+        where the position stood, and nothing a place could be worked out
+        from: no position, no zone code, no lock record, no distance. The
+        distances together would fix the position to a few hundred metres.
+        """
+        local = self.local
+        if local is None:
+            return None
+        placed: dict[str, int] | None = None
+        if self.placement is not None:
+            values = list(self.placement.values())
+            unplaced = sum(1 for value in values if value is None)
+            nearby = sum(1 for value in values if value)
+            placed = {
+                "at_position": len(values) - unplaced - nearby,
+                "nearby": nearby,
+                "unplaced": unplaced,
+            }
+        return {
+            **self._last_poll,
+            # Whether NWS refused a list and shorter ones are in use. Not the
+            # length: it is half that of the list refused, and so says how
+            # many zones were asked about.
+            "lists_shortened": self._limit < REQUEST_LIMIT,
+            "alerts_in_area_asked": len(self._area),
+            "alerts_placed": placed,
+            "lock_records": len(local.locks),
+        }
 
     async def async_fetch(
         self,
@@ -868,11 +910,13 @@ class NWSProvider:
             ):
                 # Out of coverage, with nothing held or for long enough to
                 # be believed. No lock record is made for such a position.
+                self._polled("out_of_coverage", [])
                 return nothing
             # See ``_OUT_OF_REACH_HOLD``: answer for the last believed
             # position. What is asked is what was asked before the step.
             poll = replace(poll, lat=self._believed[0], lon=self._believed[1])
         position = poll
+        stood = "in_coverage" if in_coverage else "held_at_last_believed"
 
         def calculate() -> list[list[str]]:
             lock = locks.lock_for(
@@ -894,6 +938,7 @@ class NWSProvider:
             raise ProviderError(unusable) from None
         if local.after_lock is not None:
             local.after_lock()
+        self._polled(stood, parts)
         if not parts:
             # Zones are near, and none is within reach of the centre drawn.
             return nothing
@@ -945,6 +990,7 @@ class NWSProvider:
                 unreadable,
             )
         self._unreadable = bool(unreadable)
+        self._last_poll["unreadable_records"] = unreadable
         area = dict(found for found in map(_feature_id, features) if found)
         return _LocalReply(
             alerts=alerts,
@@ -953,6 +999,18 @@ class NWSProvider:
             area=area,
             distances=distances,
         )
+
+    def _polled(self, stood: str, parts: list[list[str]]) -> None:
+        """Record what this poll asked, for ``local_state``.
+
+        The number of lists and not the number of zones: with the dataset,
+        which is public, a zone count narrows where the request was centred.
+        """
+        self._last_poll = {
+            "position": stood,
+            "zone_lists": len(parts),
+            "unreadable_records": 0,
+        }
 
     async def _zone_features(
         self,

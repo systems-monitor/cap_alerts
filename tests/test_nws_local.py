@@ -1537,3 +1537,97 @@ async def test_the_zone_lookups_do_not_run_on_the_event_loop(lattice, monkeypatc
     await _poll(_provider(lattice), _NWS(_everywhere()), monkeypatch)
 
     assert where == [False, False, False]
+
+
+# ---------------------------------------------------------------------------
+# What the diagnostics download is told
+# ---------------------------------------------------------------------------
+
+
+def _plain(state: Any) -> bool:
+    """Whether a value holds nothing a place could be worked out from: whole
+    numbers, yes or no, nothing, and one of four fixed words."""
+    words = {"not_polled", "in_coverage", "held_at_last_believed", "out_of_coverage"}
+    if isinstance(state, dict):
+        return all(
+            isinstance(key, str) and _plain(value) for key, value in state.items()
+        )
+    return state is None or isinstance(state, (bool, int)) or state in words
+
+
+async def test_local_mode_reports_what_its_last_poll_did_in_counts(
+    lattice, monkeypatch
+):
+    here = _number(*_HOME)
+    unplaced = _alert(900, [here])
+    unplaced["properties"]["affectedZones"] = [f"{_ZONES_URL}/forecast/NYZ999"]
+    broken = _alert(901, [here])
+    broken["properties"]["expires"] = ["not", "a", "time"]
+    broken["properties"]["headline"] = ["not", "text"]
+    provider = _provider(lattice)
+
+    assert NWSProvider().local_state is None  # not in local mode
+    before = provider.local_state
+    assert before["position"] == "not_polled"
+    assert before["alerts_placed"] is None and before["zone_lists"] == 0
+
+    service = _NWS([*_everywhere(), unplaced, broken])
+    alerts = await _poll(provider, service, monkeypatch)
+
+    state = provider.local_state
+    assert state["position"] == "in_coverage"
+    assert state["zone_lists"] == len(_active(service)) > 0
+    assert state["lists_shortened"] is False
+    assert state["lock_records"] == 1
+    assert state["unreadable_records"] == 1
+    placed = state["alerts_placed"]
+    assert placed["at_position"] == 1 and placed["unplaced"] == 1
+    assert placed["nearby"] == len(alerts) - 2 > 5
+    assert state["alerts_in_area_asked"] >= len(alerts)
+    assert _plain(state) and _plain(before)
+
+
+async def test_local_mode_reports_where_the_position_stood(lattice, monkeypatch):
+    """In coverage, held at the last place believed during a jump out of
+    it, and out of coverage once the jump is believed. A word each time, and
+    never the place."""
+    service = _NWS(_everywhere())
+    provider = _provider(lattice)
+    abroad = _at(10.0, -30.0)
+
+    await _poll(provider, service, monkeypatch)
+    lists = provider.local_state["zone_lists"]
+    await _poll(provider, service, monkeypatch, config=abroad)
+    held = provider.local_state
+    assert (held["position"], held["zone_lists"]) == ("held_at_last_believed", lists)
+
+    provider._left_at -= _nws_mod._OUT_OF_REACH_HOLD
+    await _poll(provider, service, monkeypatch, config=abroad)
+    gone = provider.local_state
+    assert (gone["position"], gone["zone_lists"]) == ("out_of_coverage", 0)
+    assert gone["lock_records"] == 1  # none was made for the place abroad
+    assert _plain(held) and _plain(gone)
+
+
+async def test_a_list_nws_would_not_take_shows_in_what_is_reported(
+    lattice, monkeypatch
+):
+    provider = _provider(lattice)
+    service = _NWS(_everywhere(), longest=120)
+
+    await _poll(provider, service, monkeypatch)
+
+    state = provider.local_state
+    assert state["lists_shortened"] is True
+    assert _plain(state)
+    # Whether, and not how long: the length NWS took is half that of the
+    # list it refused, which is the number of zones asked about.
+    assert set(state) == {
+        "position",
+        "zone_lists",
+        "unreadable_records",
+        "lists_shortened",
+        "alerts_in_area_asked",
+        "alerts_placed",
+        "lock_records",
+    }
