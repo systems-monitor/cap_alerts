@@ -362,6 +362,258 @@ async def test_with_the_option_off_the_entry_asks_by_point_as_before(
 
 
 # ---------------------------------------------------------------------------
+# How far each alert is, for the entities
+# ---------------------------------------------------------------------------
+
+
+def _by_event(provider: NWSProvider, alerts: list[Any]) -> dict[str, float | None]:
+    """The placement table, keyed by the squares' numbers as ``_events`` is."""
+    assert provider.placement is not None
+    return {
+        alert.parameters["VTEC"][0].split(".")[5]: provider.placement[alert.id]
+        for alert in alerts
+    }
+
+
+async def test_each_alert_returned_has_its_distance_from_the_position(
+    lattice, monkeypatch
+):
+    """0 for the alert that applies at the position, and for the others the
+    distance to the nearest edge of what they cover, to a tenth of a
+    kilometre and never beyond the radius."""
+    provider = _provider(lattice)
+    assert provider.placement is None  # nothing is known before a poll
+    assert provider.places_alerts is True
+
+    alerts = await _poll(provider, _NWS(_everywhere()), monkeypatch)
+
+    placed = _by_event(provider, alerts)
+    here = f"{_number(*_HOME):04d}"
+    assert placed[here] == 0.0
+    assert set(provider.placement) == {alert.id for alert in alerts}
+    others = [distance for event, distance in placed.items() if event != here]
+    assert others
+    for distance in others:
+        assert distance is not None
+        assert 0.0 < distance <= 100.0 * 1.02
+        assert round(distance, 1) == distance
+    # The square next door starts a quarter of a degree of longitude away.
+    east = f"{_number(*_HOME) + 1:04d}"
+    assert placed[east] == pytest.approx(haversine_km(*_HOME, 40.25, -74.0), abs=0.3)
+
+
+async def test_an_alert_that_cannot_be_placed_has_no_distance(lattice, monkeypatch):
+    here = _number(*_HOME)
+    newer = _alert(3, [here])
+    newer["properties"]["affectedZones"] = [f"{_ZONES_URL}/forecast/NYZ999"]
+    provider = _provider(lattice)
+
+    alerts = await _poll(provider, _NWS([newer, _alert(1, [here])]), monkeypatch)
+
+    assert _by_event(provider, alerts) == {"0003": None, "0001": 0.0}
+
+
+async def test_an_event_in_two_parts_is_as_near_as_its_nearest_part(
+    lattice, monkeypatch
+):
+    """One warning published as two records, one for the square the position
+    is in and one for a square to the east. It is one alert, and it applies
+    at the position."""
+    here = _number(*_HOME)
+    parts = [_alert(5, [here + 2]), _alert(5, [here])]
+    parts[0]["properties"]["id"] += ".east"
+
+    for order in (parts, parts[::-1]):
+        provider = _provider(lattice)
+        alerts = await _poll(provider, _NWS(order), monkeypatch)
+        assert set(_by_event(provider, alerts).values()) == {0.0}
+
+
+def _statement(tracking: int, squares: list[int]) -> dict[str, Any]:
+    """A product without VTEC, as a Special Weather Statement is. The
+    provider gives such a product an ID of its own after the reply is read,
+    so that a re-issue keeps one entity."""
+    record = _alert(tracking, squares)
+    record["properties"]["event"] = "Special Weather Statement"
+    record["properties"]["parameters"] = {"AWIPSidentifier": ["SPSOKX"]}
+    record["properties"]["sent"] = f"2026-04-14T19:{tracking % 60:02d}:00+00:00"
+    return record
+
+
+async def test_a_product_without_vtec_keeps_its_distance(lattice, monkeypatch):
+    """Two statements, one for the square the position is in and one for a
+    square to the east, the second issued twice. Each is placed where it is,
+    under the ID the entry holds it by."""
+    here = _number(*_HOME)
+    records = [
+        _statement(1, [here]),
+        _statement(2, [here + 2]),
+        _statement(3, [here + 2]),
+    ]
+    provider = _provider(lattice)
+
+    alerts = await _poll(provider, _NWS(records), monkeypatch)
+
+    assert len(alerts) == 2  # the re-issue is one alert
+    assert set(provider.placement) == {alert.id for alert in alerts}
+    placed = {
+        alert.geocodes["UGC"][0]: provider.placement[alert.id] for alert in alerts
+    }
+    assert placed[f"NYZ{here:03d}"] == 0.0
+    assert placed[f"NYZ{here + 2:03d}"] == pytest.approx(
+        haversine_km(*_HOME, 40.25, -73.5), abs=0.3
+    )
+
+
+async def test_a_warning_a_few_metres_away_is_not_rounded_into_the_position(
+    lattice, monkeypatch
+):
+    """A warning drawn as a polygon whose edge is about 25 metres from the
+    position. It does not apply there, and its distance says so."""
+    here = _number(*_HOME)
+    box = [[-74.2, 40.2], [-74.1, 40.2], [-74.1, 40.3], [-74.2, 40.3], [-74.2, 40.2]]
+    provider = _provider(lattice)
+
+    await _poll(
+        provider,
+        _NWS([_alert(1, [here], polygon=box)]),
+        monkeypatch,
+        config=_at(40.25, -74.2003),
+    )
+
+    assert list(provider.placement.values()) == [0.1]
+
+
+async def test_an_event_with_a_part_that_cannot_be_placed_may_be_here(
+    lattice, monkeypatch
+):
+    """One warning in two records: one for a square to the east, one naming
+    a zone the dataset does not have. The second may be for the position, so
+    the event is not reported as 40 km away."""
+    here = _number(*_HOME)
+    parts = [_alert(5, [here + 2]), _alert(5, [here])]
+    parts[0]["properties"]["id"] += ".east"
+    parts[1]["properties"]["affectedZones"] = [f"{_ZONES_URL}/forecast/NYZ999"]
+
+    for order in (parts, parts[::-1]):
+        provider = _provider(lattice)
+        alerts = await _poll(provider, _NWS(order), monkeypatch)
+        assert set(_by_event(provider, alerts).values()) == {None}
+
+    # A third part, for the square the position is in, settles it.
+    for order in (parts + [_alert(5, [here])], [_alert(5, [here])] + parts):
+        order[order.index(_alert(5, [here]))]["properties"]["id"] += ".here"
+        provider = _provider(lattice)
+        alerts = await _poll(provider, _NWS(order), monkeypatch)
+        assert set(_by_event(provider, alerts).values()) == {0.0}
+
+
+async def test_the_distances_follow_the_position(lattice, monkeypatch):
+    here = _number(*_HOME)
+    provider = _provider(lattice)
+    service = _NWS([_alert(1, [here])])
+
+    await _poll(provider, service, monkeypatch)
+    assert list(provider.placement.values()) == [0.0]
+    moved = await _poll(
+        provider, service, monkeypatch, config=_at(*displaced(*_HOME, 60.0, 90.0))
+    )
+
+    (distance,) = _by_event(provider, moved).values()
+    assert distance == pytest.approx(60.0 - haversine_km(*_HOME, 40.25, -74.0), abs=1.0)
+
+
+async def test_an_alert_gone_from_the_reply_keeps_the_place_it_last_had(
+    lattice, monkeypatch
+):
+    """The store may hold an alert for a while after the feed drops it. Its
+    entity must not lose its distance, nor be counted as at the position
+    when it was nearby."""
+    east = _number(40.25, -73.1)
+    provider = _provider(lattice)
+    first = await _poll(provider, _NWS([_alert(east, [east])]), monkeypatch)
+    before = dict(provider.placement)
+    assert next(iter(before.values())) > 0
+
+    assert await _poll(provider, _NWS([]), monkeypatch) == []
+
+    assert provider.placement == before
+    assert first[0].id in provider.placement
+
+
+async def test_a_position_that_wanders_does_not_rewrite_every_distance(
+    lattice, monkeypatch
+):
+    """A phone lying still reports a position that moves by tens of metres.
+    A distance already reported is kept until it has changed by half a
+    kilometre. Whether an alert applies at the position is never held."""
+    east = _number(40.25, -73.1)
+    provider = _provider(lattice)
+    service = _NWS([_alert(east, [east])])
+    await _poll(provider, service, monkeypatch)
+    (reported,) = provider.placement.values()
+
+    for metres in (30, 80, 250, 400):
+        nudged = displaced(*_HOME, metres / 1000.0, 90.0)
+        await _poll(provider, service, monkeypatch, config=_at(*nudged))
+        assert list(provider.placement.values()) == [reported]
+
+    await _poll(
+        provider, service, monkeypatch, config=_at(*displaced(*_HOME, 0.7, 90.0))
+    )
+    (moved,) = provider.placement.values()
+    assert moved == pytest.approx(reported - 0.7, abs=0.15)
+
+    # Into the alert's own square, a few metres past its edge: at once.
+    inside = (40.25, -73.4999)
+    await _poll(provider, service, monkeypatch, config=_at(*inside))
+    assert list(provider.placement.values()) == [0.0]
+    # And out again, past the band within which a zone still counts.
+    await _poll(provider, service, monkeypatch, config=_at(40.25, -73.53))
+    (out,) = provider.placement.values()
+    assert out == pytest.approx(2.5, abs=0.5)
+
+
+async def test_crossing_a_warning_s_edge_is_reported_at_once_both_ways(
+    lattice, monkeypatch
+):
+    """A warning drawn as a polygon, and a position 300 metres outside it,
+    then inside, then 300 metres outside again. The steps are smaller than
+    the half kilometre a distance is held for; being inside or outside is
+    not a distance, and is never held."""
+    here = _number(*_HOME)
+    box = [[-74.2, 40.2], [-74.1, 40.2], [-74.1, 40.3], [-74.2, 40.3], [-74.2, 40.2]]
+    provider = _provider(lattice)
+    service = _NWS([_alert(1, [here], polygon=box)])
+    outside, inside = _at(40.25, -74.2035), _at(40.25, -74.19)
+
+    seen = []
+    for position in (outside, inside, outside, inside):
+        await _poll(provider, service, monkeypatch, config=position)
+        seen.append(next(iter(provider.placement.values())))
+
+    assert seen[1] == seen[3] == 0.0
+    assert seen[0] == seen[2] == pytest.approx(0.3, abs=0.1)
+
+
+async def test_nothing_is_placed_out_of_coverage_or_with_the_mode_off(
+    lattice, monkeypatch
+):
+    provider = _provider(lattice)
+
+    await _poll(provider, _NWS(_everywhere()), monkeypatch, config=_at(10.0, -30.0))
+    assert provider.placement == {}
+
+    async def page(_session, _url, *, user_agent=None):
+        return {"type": "FeatureCollection", "features": []}
+
+    monkeypatch.setattr(provider, "_fetch_page", page)
+    await provider.async_fetch(None, _TRACKER, {"local_zones": False})
+    assert provider.placement is None
+    assert NWSProvider().places_alerts is False
+
+
+# ---------------------------------------------------------------------------
 # What it sends
 # ---------------------------------------------------------------------------
 

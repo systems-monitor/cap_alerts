@@ -700,6 +700,12 @@
       },
       "last_updated": {
         "name": "Last updated"
+      },
+      "nearby_alert_count": {
+        "name": "Nearby alert count"
+      },
+      "area_alert_count": {
+        "name": "Alert count within radius"
       }
     }
   },

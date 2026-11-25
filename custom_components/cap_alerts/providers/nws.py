@@ -97,6 +97,11 @@ _HALVING_REMEMBERED = timedelta(hours=24)
 # position it believed, with live data, so that a warning issued there in the
 # meantime still arrives; after it, the new position is believed.
 _OUT_OF_REACH_HOLD = timedelta(minutes=15)
+# A distance already reported for an alert is kept until the new one differs
+# by this much. A phone lying still reports a position that wanders by tens
+# of metres; without this each wander would rewrite the distance of every
+# alert held. Whether an alert applies at the position is never held back.
+_DISTANCE_STEP_KM = 0.5
 # The widest circle the zone lookup accepts.
 _WIDEST_KM = 100_000.0
 # The radius has no upper limit. No two places on Earth are farther apart
@@ -166,6 +171,36 @@ class _LocalReply:
     beyond: set[str]
     # Every alert in the replies, by ID, with its published expiry.
     area: dict[str, str]
+    # How far each alert returned is from the position, by ID: 0 for one that
+    # applies at the position, ``None`` for one that could not be placed.
+    distances: dict[str, float | None]
+
+
+def _reported_km(here: bool, distance_km: float | None) -> float | None:
+    """The distance reported for one placed record, to a tenth of a kilometre.
+
+    0 only for a record that applies at the position: that is decided by the
+    placing, and a record 40 metres outside it is not rounded into it.
+    """
+    if here:
+        return 0.0
+    if distance_km is None:
+        return None
+    return max(round(distance_km, 1), 0.1)
+
+
+def _nearer(one: float | None, other: float | None) -> float | None:
+    """The place of an event published as two records placed differently.
+
+    At the position if either part is. Otherwise unplaced if either part is,
+    since that part may be for the position. Otherwise as near as the
+    nearer part.
+    """
+    if one == 0.0 or other == 0.0:
+        return 0.0
+    if one is None or other is None:
+        return None
+    return min(one, other)
 
 
 def _setting(options: Mapping[str, Any], key: str, default: float) -> float:
@@ -460,6 +495,13 @@ class NWSProvider:
         # Local mode only: the last position found within coverage. Kept in
         # memory and nowhere else.
         self._believed: tuple[float, float] | None = None
+        # Local mode only, for the entities: how far each alert the entry
+        # holds is from the position, in kilometres, by alert ID. 0 for an
+        # alert that applies at the position; ``None`` for one that could not
+        # be placed, which may be for the position. ``None`` as a whole when
+        # the entry is not in local mode or has not polled yet. Worked out
+        # here from the position; it is never sent anywhere.
+        self.placement: dict[str, float | None] | None = None
 
     @property
     def name(self) -> str:
@@ -539,6 +581,17 @@ class NWSProvider:
                 return "cannot_connect"
         return None
 
+    @property
+    def places_alerts(self) -> bool:
+        """Whether this entry's alerts are placed against its position (#316).
+
+        Read by the entity platform, with ``placement``, without its knowing
+        which provider this is: an entry whose provider places alerts gets a
+        count of nearby alerts and a count of all within the radius beside
+        the count at the position, and a distance on every alert.
+        """
+        return self.local is not None
+
     async def async_fetch(
         self,
         session: aiohttp.ClientSession,
@@ -571,6 +624,10 @@ class NWSProvider:
 
         # Runs after pagination completes, never per page: a product and the
         # re-issue superseding it can land on either side of a page boundary.
+        # The merge gives a re-issued product an ID of its own. Its distance
+        # was worked out under the ID its record came with, so that is kept
+        # by the message's identifier, which the merge leaves alone.
+        came_as = {a.identifier: a.id for a in alerts if a.identifier}
         ctx = StageContext(now=datetime.now(timezone.utc))
         for run in _NWS_CONVENTIONS.stages_at("merge"):
             alerts = run(alerts, ctx)
@@ -607,6 +664,24 @@ class NWSProvider:
         self._area = (
             _carry_over(local.area, self._area, set(), now) if local is not None else {}
         )
+        if local is None:
+            self.placement = None
+        else:
+            # An alert absent from this poll that the store may still hold
+            # keeps the place it last had.
+            last = self.placement or {}
+            placement = {
+                alert_id: last[alert_id]
+                for alert_id in self._tracked
+                if alert_id in last
+            }
+            for alert in alerts:
+                distance = local.distances.get(came_as.get(alert.identifier, alert.id))
+                before = last.get(alert.id)
+                if distance and before and abs(distance - before) < _DISTANCE_STEP_KM:
+                    distance = before
+                placement[alert.id] = distance
+            self.placement = placement
         return alerts + cancellations
 
     async def _fetch_cancellations(
@@ -762,7 +837,7 @@ class NWSProvider:
         limit = self._limit
 
         loop = asyncio.get_running_loop()
-        nothing = _LocalReply(alerts=[], parts=[], beyond=set(), area={})
+        nothing = _LocalReply(alerts=[], parts=[], beyond=set(), area={}, distances={})
         unusable = "NWS local mode: the position, radius or hysteresis is not usable"
 
         def covered() -> bool:
@@ -844,6 +919,7 @@ class NWSProvider:
         # reply covers the whole area asked about, and a record that cannot
         # be placed at all is kept by ``place_alerts`` as possibly here.
         alerts = []
+        distances: dict[str, float | None] = {}
         unreadable = 0
         for where in placed:
             if where.distance_km is None and not _names_an_alert(where.feature):
@@ -854,10 +930,14 @@ class NWSProvider:
             except _UNREADABLE:
                 unreadable += 1
                 continue
-            if _text_is_text(alert):
-                alerts.append(alert)
-            else:
+            if not _text_is_text(alert):
                 unreadable += 1
+                continue
+            alerts.append(alert)
+            distance = _reported_km(where.here, where.distance_km)
+            if alert.id in distances:
+                distance = _nearer(distances[alert.id], distance)
+            distances[alert.id] = distance
         if unreadable and not self._unreadable:
             _LOGGER.warning(
                 "nws: %d alert record(s) from NWS could not be read and were set "
@@ -871,6 +951,7 @@ class NWSProvider:
             parts=parts,
             beyond=set(area) - {alert.id for alert in alerts},
             area=area,
+            distances=distances,
         )
 
     async def _zone_features(

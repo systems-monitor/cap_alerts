@@ -29,6 +29,7 @@ import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -53,7 +54,14 @@ from custom_components.cap_alerts.providers.nws_zone_data import (
     async_get_zone_data,
 )
 from custom_components.cap_alerts.providers.nws_zones import ZoneSet
-from tests.test_nws_local import _HOME, _NWS, _alert, _everywhere, _number
+from tests.test_nws_local import (
+    _HOME,
+    _NWS,
+    _alert,
+    _everywhere,
+    _number,
+    _statement,
+)
 from tests.test_nws_lock_data import real_storage
 from tests.test_nws_matching import _lattice
 
@@ -441,6 +449,165 @@ async def test_a_damaged_lock_file_does_not_stop_the_entry(
     assert service.shape()[0] == first  # the record survived the damage
     assert "1 record(s) recovered" in caplog.text
     assert len(json.loads(file.read_text())["data"]["records"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# The entities: three counts, and a distance on each alert
+# ---------------------------------------------------------------------------
+
+
+def _count(hass: HomeAssistant, entry: MockConfigEntry, suffix: str):
+    """The state of one of the entry's count sensors, or ``None`` if there is none."""
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_{suffix}"
+    )
+    return None if entity_id is None else hass.states.get(entity_id)
+
+
+async def test_an_entry_in_local_mode_counts_at_the_position_nearby_and_both(
+    hass, storage, dataset, service
+):
+    """The count that existed before keeps its meaning: alerts that apply at
+    the position. Beside it are the alerts within the radius that do not,
+    and the two together. Each alert's sensor carries its distance."""
+    entry = _entry(hass)
+
+    await _set_up(hass, entry)
+
+    here, nearby, both = (
+        _count(hass, entry, suffix)
+        for suffix in ("count", "count_nearby", "count_area")
+    )
+    assert here.state == "1"  # the square the position is in
+    assert int(nearby.state) > 5
+    assert int(both.state) == 1 + int(nearby.state) == len(entry.runtime_data.data)
+    for state in (here, nearby, both):
+        assert state.attributes["active"] == int(state.state)
+        assert state.attributes["upcoming"] == 0
+
+    distances = [
+        state.attributes["distance_km"]
+        for state in hass.states.async_all("sensor")
+        if "distance_km" in state.attributes
+    ]
+    assert len(distances) == int(both.state)
+    assert distances.count(0.0) == 1
+    assert all(0.0 <= distance <= 102.0 for distance in distances)
+
+
+async def test_until_the_first_poll_the_counts_by_place_are_unknown(
+    hass, storage, dataset, service
+):
+    """Alerts restored at startup have not been placed. Counting every one
+    as at the position would raise that count, for an alert two counties
+    away, on every restart. The count of everything held is known."""
+    entry = _entry(hass)
+    await _set_up(hass, entry)
+    held = len(entry.runtime_data.data)
+    entry.runtime_data.provider.placement = None  # as before the first poll
+    entry.runtime_data.async_update_listeners()
+    await hass.async_block_till_done()
+
+    assert _count(hass, entry, "count").state == "unknown"
+    assert _count(hass, entry, "count_nearby").state == "unknown"
+    assert _count(hass, entry, "count_area").state == str(held)
+    assert "active" not in _count(hass, entry, "count").attributes
+
+
+async def test_an_alert_that_cannot_be_placed_counts_at_the_position(
+    hass, storage, dataset, service
+):
+    """It may be for the position. Counted as nearby, a count of zero at the
+    position would say that nothing is."""
+    here = _number(*_HOME)
+    newer = _alert(3, [here])
+    newer["properties"]["affectedZones"] = [
+        "https://api.weather.gov/zones/forecast/NYZ999"
+    ]
+    service.active = [newer]
+    entry = _entry(hass)
+
+    await _set_up(hass, entry)
+
+    assert _count(hass, entry, "count").state == "1"
+    assert _count(hass, entry, "count_nearby").state == "0"
+    (state,) = (
+        state
+        for state in hass.states.async_all("sensor")
+        if "distance_km" in state.attributes
+    )
+    assert state.attributes["distance_km"] is None
+
+
+async def test_a_product_without_vtec_is_counted_where_it_is(
+    hass, storage, dataset, service
+):
+    """A Special Weather Statement for the square the position is in and one
+    for a square to the east. The provider gives such products IDs of its
+    own; each is still counted where it lies."""
+    here = _number(*_HOME)
+    service.active = [_statement(1, [here]), _statement(2, [here + 2])]
+    entry = _entry(hass)
+
+    await _set_up(hass, entry)
+
+    assert _count(hass, entry, "count").state == "1"
+    assert _count(hass, entry, "count_nearby").state == "1"
+    assert _count(hass, entry, "count_area").state == "2"
+    distances = sorted(
+        state.attributes["distance_km"]
+        for state in hass.states.async_all("sensor")
+        if "distance_km" in state.attributes
+    )
+    assert distances[0] == 0.0
+    # Two squares east: its near edge is three quarters of a degree away.
+    assert distances[1] == pytest.approx(63.7, abs=0.5)
+
+
+async def test_an_entry_that_asks_by_point_has_one_count_and_no_distances(
+    hass, storage, dataset, monkeypatch
+):
+    here = _number(*_HOME)
+
+    async def page(_provider, _session, _url, *, user_agent=None):
+        found = [_alert(1, [here]), _alert(2, [here])]
+        return {"type": "FeatureCollection", "features": found}
+
+    monkeypatch.setattr(NWSProvider, "_fetch_page", page)
+    entry = _entry(hass, local_zones=False)
+
+    await _set_up(hass, entry)
+
+    assert _count(hass, entry, "count").state == "2"
+    assert _count(hass, entry, "count_nearby") is None
+    assert _count(hass, entry, "count_area") is None
+    assert not any(
+        "distance_km" in state.attributes for state in hass.states.async_all("sensor")
+    )
+
+
+async def test_switching_local_mode_off_takes_the_two_extra_counts_away(
+    hass, storage, dataset, service, monkeypatch
+):
+    """They would otherwise stay in the registry for ever, unavailable."""
+    entry = _entry(hass)
+    await _set_up(hass, entry)
+    registry = er.async_get(hass)
+    extra = [f"{entry.entry_id}_count_nearby", f"{entry.entry_id}_count_area"]
+    assert all(registry.async_get_entity_id("sensor", DOMAIN, uid) for uid in extra)
+
+    async def page(_provider, _session, _url, *, user_agent=None):
+        return {"type": "FeatureCollection", "features": []}
+
+    monkeypatch.setattr(NWSProvider, "_fetch_page", page)
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, "local_zones": False}
+    )
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert not any(registry.async_get_entity_id("sensor", DOMAIN, uid) for uid in extra)
+    assert _count(hass, entry, "count") is not None
 
 
 # ---------------------------------------------------------------------------
