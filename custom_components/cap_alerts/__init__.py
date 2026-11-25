@@ -51,6 +51,7 @@ from .providers.cap_content_cache import CAPContentCache
 from .providers.nws import NWSProvider
 from .providers.nws_local import NWSLocalHost, local_mode
 from .providers.nws_lock_data import LockRecordFile
+from .providers.nws_zone_fetch import async_remove_zone_data
 from .restore import AlertRestoreStore
 from .views import CapAlertsGeometryView
 from .websocket import async_register as async_register_ws
@@ -221,6 +222,21 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     # give the area away, so they do not outlive the entry.
     await LockRecordFile(hass, entry.entry_id).async_remove()
     hass.data.get(DOMAIN, {}).get("nws_local", {}).pop(entry.entry_id, None)
+    # The NWS zone dataset is kept for the entries in local mode. It goes
+    # with the last of them, and with the integration's last entry whatever
+    # that entry was, so nothing is left behind when the integration is. An
+    # entry that is disabled still counts: it needs the file when it returns.
+    # Turning local mode off keeps the file, since it may be turned on again.
+    others = [
+        other
+        for other in hass.config_entries.async_entries(DOMAIN)
+        if other.entry_id != entry.entry_id
+    ]
+    was_local = local_mode(entry.data, entry.options)[0]
+    still_used = any(local_mode(other.data, other.options)[0] for other in others)
+    unused = not still_used and (was_local or not others)
+    if unused and await async_remove_zone_data(hass):
+        _LOGGER.info("nws: removed the zone data file; no entry uses local mode")
 
 
 async def _async_entry_updated(

@@ -26,7 +26,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
@@ -53,6 +53,7 @@ from custom_components.cap_alerts.providers.nws_zone_data import (
     REASON_MISSING,
     ZoneDataUnavailableError,
     async_get_zone_data,
+    zone_data_path,
 )
 from custom_components.cap_alerts.providers.nws_zones import ZoneSet
 from tests.test_nws_local import (
@@ -450,6 +451,147 @@ async def test_a_damaged_lock_file_does_not_stop_the_entry(
     assert service.shape()[0] == first  # the record survived the damage
     assert "1 record(s) recovered" in caplog.text
     assert len(json.loads(file.read_text())["data"]["records"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# The zone data file goes with the last entry that uses it
+# ---------------------------------------------------------------------------
+
+
+def _zone_file(hass: HomeAssistant, storage):
+    """A file at the dataset's fixed path. Reading it is stood in for by the
+    ``dataset`` fixture, so what it holds does not matter here."""
+    path = zone_data_path(hass)
+    assert path.parent == storage
+    path.write_bytes(b"the zone data")
+    return path
+
+
+_BY_ZONE = {"provider": "nws", "zone_id": "NYZ005"}
+
+
+def _other_entry(
+    hass: HomeAssistant,
+    unique_id: str,
+    data: dict[str, Any] | None = None,
+    **options: Any,
+) -> MockConfigEntry:
+    entry = MockConfigEntry(
+        domain=DOMAIN, data=dict(data or _DATA), options=options, unique_id=unique_id
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+async def _set_up_all(hass: HomeAssistant, *entries: MockConfigEntry) -> None:
+    """Setting up one entry of an integration sets up the rest with it."""
+    assert await hass.config_entries.async_setup(entries[0].entry_id)
+    await hass.async_block_till_done()
+    assert all(entry.state is ConfigEntryState.LOADED for entry in entries)
+
+
+async def _remove(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_the_zone_data_goes_with_the_last_local_mode_entry(
+    hass, storage, dataset, service
+):
+    file = _zone_file(hass, storage)
+    first = _entry(hass)
+    second = _other_entry(hass, "nws-local-second", **_OPTIONS)
+    by_zone = _other_entry(hass, "nws-by-zone", _BY_ZONE)
+    await _set_up_all(hass, first, second, by_zone)
+
+    await _remove(hass, first)
+    assert file.exists()  # the second still uses it
+
+    await _remove(hass, second)
+    assert not file.exists()
+    # The entry configured by zone is untouched.
+    assert by_zone.state is ConfigEntryState.LOADED
+
+
+async def test_an_entry_that_never_used_it_does_not_take_the_zone_data_with_it(
+    hass, storage, dataset, service
+):
+    """The file was put there ahead of turning local mode on. Deleting some
+    other entry leaves it, while any entry remains."""
+    file = _zone_file(hass, storage)
+    by_zone = _other_entry(hass, "nws-by-zone", _BY_ZONE)
+    another = _other_entry(hass, "nws-by-zone-too", {**_BY_ZONE, "zone_id": "NYZ006"})
+    await _set_up_all(hass, by_zone, another)
+
+    await _remove(hass, by_zone)
+
+    assert file.exists()
+
+
+async def test_the_zone_data_goes_with_the_integration_s_last_entry(
+    hass, storage, dataset, service
+):
+    """Whatever that entry was: nothing is left behind when the integration is."""
+    file = _zone_file(hass, storage)
+    by_zone = _other_entry(hass, "nws-by-zone", _BY_ZONE)
+    await _set_up_all(hass, by_zone)
+
+    await _remove(hass, by_zone)
+
+    assert not file.exists()
+
+
+async def test_a_disabled_local_mode_entry_keeps_the_zone_data(
+    hass, storage, dataset, service
+):
+    """It needs the file when it is enabled again."""
+    file = _zone_file(hass, storage)
+    first = _entry(hass)
+    disabled = MockConfigEntry(
+        domain=DOMAIN,
+        data=dict(_DATA),
+        options=dict(_OPTIONS),
+        unique_id="nws-local-disabled",
+        disabled_by=ConfigEntryDisabler.USER,
+    )
+    disabled.add_to_hass(hass)
+    await _set_up(hass, first)
+
+    await _remove(hass, first)
+
+    assert file.exists()
+
+
+async def test_turning_local_mode_off_keeps_the_zone_data(
+    hass, storage, dataset, service
+):
+    """It may be turned on again. Only deleting the entry removes the file."""
+    file = _zone_file(hass, storage)
+    entry = _entry(hass)
+    await _set_up(hass, entry)
+
+    hass.config_entries.async_update_entry(entry, options={"local_zones": False})
+    await hass.async_block_till_done()
+    assert file.exists()
+
+    await _remove(hass, entry)
+    assert not file.exists()  # the integration's last entry
+
+
+async def test_an_entry_is_removed_even_if_the_zone_data_cannot_be(
+    hass, storage, dataset, service, caplog
+):
+    path = zone_data_path(hass)
+    path.mkdir()
+    entry = _entry(hass)
+    await _set_up(hass, entry)
+
+    await _remove(hass, entry)
+
+    assert hass.config_entries.async_get_entry(entry.entry_id) is None
+    assert path.is_dir()
+    assert "could not be removed" in caplog.text
+    assert not _lock_file(storage, entry).exists()
 
 
 # ---------------------------------------------------------------------------

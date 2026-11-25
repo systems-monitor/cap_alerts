@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import stat
+import time
 from typing import Any
 from unittest.mock import patch
 
@@ -53,6 +54,7 @@ from custom_components.cap_alerts.providers.nws_zone_fetch import (
     ZoneDataFetchError,
     async_adopt_zone_data,
     async_download_zone_data,
+    async_remove_zone_data,
 )
 
 _URL = "https://example.invalid/releases/download/v0.9.0/nws_zones.jsonl.gz"
@@ -804,3 +806,101 @@ async def test_a_redirect_to_a_host_name_that_cannot_be_decoded_is_blocked(
     assert raised.value.reason == REASON_BLOCKED
     assert _requested(aioclient_mock) == [_URL]
     assert storage.read_bytes() == working
+
+
+# ---------------------------------------------------------------------------
+# Taking the dataset away again
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_removing_deletes_the_dataset_and_a_part_file_left_behind(
+    hass, storage, working
+):
+    part = storage.with_name(storage.name + ".part")
+    part.write_bytes(b"an install that was cut short")
+    beside = storage.with_name("cap_alerts.something_else")
+    beside.write_bytes(b"not the dataset")
+
+    assert await async_remove_zone_data(hass) is True
+
+    assert not storage.exists() and not part.exists()
+    assert beside.read_bytes() == b"not the dataset"
+
+
+@pytest.mark.asyncio
+async def test_removing_with_nothing_there_reports_that_nothing_went(hass, storage):
+    assert await async_remove_zone_data(hass) is False
+    # Only a .part file: it goes, and no dataset was removed.
+    storage.parent.mkdir(parents=True)
+    part = storage.with_name(storage.name + ".part")
+    part.write_bytes(b"x")
+    assert await async_remove_zone_data(hass) is False
+    assert not part.exists()
+
+
+@pytest.mark.asyncio
+async def test_removing_a_link_removes_the_link_and_not_what_it_points_to(
+    hass, storage, tmp_path
+):
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"precious")
+    storage.parent.mkdir(parents=True)
+    storage.symlink_to(victim)
+
+    assert await async_remove_zone_data(hass) is True
+
+    assert not storage.is_symlink()
+    assert victim.read_bytes() == b"precious"
+
+
+@pytest.mark.asyncio
+async def test_what_cannot_be_removed_is_logged_and_does_not_raise(
+    hass, storage, caplog
+):
+    """A directory where the file should be. The caller is the removal of
+    an entry, which must not fail over it."""
+    storage.mkdir(parents=True)
+    (storage / "kept").write_text("not ours")
+
+    assert await async_remove_zone_data(hass) is False
+
+    assert (storage / "kept").read_text() == "not ours"
+    assert "could not be removed" in caplog.text
+    assert str(storage.parent) not in caplog.text  # the name, not the path
+
+
+@pytest.mark.asyncio
+async def test_removing_waits_for_an_install_in_progress(hass, aioclient_mock, storage):
+    """Under the same lock: a removal asked for while an install is writing
+    happens after it, so it removes a whole file and leaves no half of one."""
+    aioclient_mock.get(_URL, content=_WANTED)
+    order: list[str] = []
+    real_write = nws_zone_fetch._write_atomic
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def slow_write(path, stored):
+        loop.call_soon_threadsafe(started.set)
+        time.sleep(0.2)
+        real_write(path, stored)
+        order.append("written")
+
+    real_remove = nws_zone_fetch._remove
+
+    def remove(path):
+        order.append("removed")
+        return real_remove(path)
+
+    with (
+        patch.object(nws_zone_fetch, "_write_atomic", slow_write),
+        patch.object(nws_zone_fetch, "_remove", remove),
+    ):
+        install = asyncio.create_task(_download(hass))
+        await started.wait()
+        assert await async_remove_zone_data(hass) is True
+        await install
+
+    assert order == ["written", "removed"]
+    assert not storage.exists()
+    assert _leftovers(storage) == []

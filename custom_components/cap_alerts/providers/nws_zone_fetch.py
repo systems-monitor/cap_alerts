@@ -39,11 +39,15 @@ steps are in a fixed order, and each protects the next:
 
 Every failure raises ``ZoneDataFetchError`` with a ``reason`` a screen can show,
 and leaves the fixed path exactly as it was.
+
+``async_remove_zone_data`` is the way back out: it deletes the file, under the
+same lock as an install.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -65,6 +69,8 @@ from .nws_zone_data import (
     verify_zone_data,
     zone_data_path,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 DOWNLOAD_TIMEOUT: Final = 120  # seconds, for the whole transfer
 MAX_REDIRECTS: Final = 5
@@ -144,6 +150,39 @@ async def async_adopt_zone_data(hass: HomeAssistant) -> str:
             raise ZoneDataFetchError(err.reason, str(err)) from err
         await _hand_over(hass)
         return digest
+
+
+async def async_remove_zone_data(hass: HomeAssistant) -> bool:
+    """Delete the dataset from the fixed path. Returns whether a file went.
+
+    For when no entry uses local mode any more (the caller decides that):
+    the file is 3.7 MB of this integration's own data and should not outlive
+    its use. It waits for an install in progress, so it cannot remove half of
+    one, and it takes a ``.part`` file left by an install that was cut short.
+    It never raises: what calls it is the removal of an entry, which must
+    not fail over a file. What could not be removed is logged and left.
+    """
+    async with _lock(hass):
+        return await hass.async_add_executor_job(_remove, zone_data_path(hass))
+
+
+def _remove(path: Path) -> bool:
+    """Unlink the dataset and its ``.part`` file; a link itself, never its target."""
+    removed = False
+    for target in (path.with_name(path.name + ".part"), path):
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as err:
+            _LOGGER.warning(
+                "nws: the zone data file %s could not be removed (%s)",
+                target.name,
+                type(err).__name__,
+            )
+            continue
+        removed = removed or target == path
+    return removed
 
 
 def _host_of(url: str) -> str:

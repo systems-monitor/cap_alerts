@@ -443,8 +443,9 @@ The integration writes `.storage/cap_alerts.<entry_id>`, the per-entry restart
 record (lifecycle fields, no alert text), and for an NWS entry in
 [local mode](#nws-local-mode) `.storage/cap_alerts.<entry_id>.nws_locks`.
 Deleting the entry removes both. The NWS zone data file,
-`.storage/cap_alerts.nws_zones.jsonl.gz`, is one you placed: delete it yourself
-if no entry uses local mode any more. Recorder history for past alert entities ages out under your
+`.storage/cap_alerts.nws_zones.jsonl.gz`, is removed when the last entry in
+local mode is deleted, and with the integration's last entry in any case.
+Turning local mode off keeps it. Recorder history for past alert entities ages out under your
 `recorder` purge policy.
 
 ## Provider notes
