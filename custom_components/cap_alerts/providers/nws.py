@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, fields, replace
@@ -11,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import aiohttp
+from yarl import URL
 
 from ..const import (
     CONF_GPS_LOC,
@@ -60,7 +62,14 @@ NWS_ZONES_BASE = "https://api.weather.gov/zones"
 # decimal places are answered with a 301 to the rounded form, so callers round
 # first. See ``async_validate_config``.
 NWS_POINTS_BASE = "https://api.weather.gov/points"
+_NWS_HOST = "api.weather.gov"
 MAX_PAGINATION_FOLLOWS = 5
+# The most one reply may hold. A full list of 300 zones on an active day is a
+# few megabytes; a reply past this is not read to its end.
+MAX_REPLY_BYTES = 64 * 1024 * 1024
+_REPLY_CHUNK = 64 * 1024
+# How much of a text the service sent is repeated in a failure message.
+_QUOTED_CHARS = 200
 
 # How far back the cancellation lookup reaches. It only has to cover the gap
 # between an alert leaving the active endpoint and the next reconciliation, so
@@ -268,6 +277,55 @@ def _text_is_text(alert: CAPAlert) -> bool:
         value is None or isinstance(value, str)
         for value in (getattr(alert, name) for name in _TEXT_FIELDS)
     )
+
+
+def _read_record(feature: Any) -> CAPAlert | None:
+    """One record of a reply as an alert, or ``None`` if it cannot be read.
+
+    A record that is not an alert at all, one the parser cannot take, and
+    one with a list or a number where text belongs are each set aside. The
+    records around it are read as usual: a reply is many alerts, and one
+    that cannot be read says nothing about the others.
+    """
+    if not _names_an_alert(feature):
+        return None
+    try:
+        alert = _parse_feature(feature)
+    except _UNREADABLE:
+        return None
+    return alert if _text_is_text(alert) else None
+
+
+def _next_page(pagination: Any) -> str | None:
+    """The address of a reply's next page, or ``None`` when there is none.
+
+    Raises ``ProviderError`` for a next page that is not on the service's
+    own host over https: the pages of one reply come from where the first
+    one did. The message does not repeat the address.
+    """
+    following = pagination.get("next") if isinstance(pagination, dict) else None
+    if not isinstance(following, str) or not following.strip():
+        return None
+    try:
+        address = URL(following)
+        ours = (
+            address.scheme == "https"
+            and address.host == _NWS_HOST
+            and address.user is None
+            and address.password is None
+            and address.explicit_port in (None, 443)
+        )
+    except (TypeError, ValueError):
+        ours = False
+    if not ours:
+        raise ProviderError("NWS API named a next page that is not on its own host")
+    return following
+
+
+def _quoted(value: Any) -> str:
+    """A text the service sent, cut short, for a failure message."""
+    text = value if isinstance(value, str) else type(value).__name__
+    return text if len(text) <= _QUOTED_CHARS else text[:_QUOTED_CHARS] + "…"
 
 
 def _carry_over(
@@ -651,7 +709,9 @@ class NWSProvider:
             if not url:
                 return []
             features = await self._features(session, url, user_agent=user_agent)
-            alerts = [_parse_feature(feature) for feature in features]
+            read = [_read_record(feature) for feature in features]
+            alerts = [alert for alert in read if alert is not None]
+            self._set_aside(len(read) - len(alerts))
         else:
             local = await self._fetch_local(session, poll, user_agent=user_agent)
             alerts = local.alerts
@@ -801,14 +861,10 @@ class NWSProvider:
 
         out: list[CAPAlert] = []
         for feature in features:
-            try:
-                alert = _parse_feature(feature)
-            except _UNREADABLE:
-                if parts is None:
-                    raise
-                # In local mode the lookup covers hundreds of zones. A record
-                # in it that cannot be read ends nothing, and must not stop
-                # the cancellations that can be read from ending theirs.
+            alert = _read_record(feature)
+            if alert is None:
+                # A record that cannot be read ends nothing, and does not
+                # stop the cancellations that can be read from ending theirs.
                 continue
             if alert.id in previously_tracked and alert.id not in active_ids:
                 out.append(alert)
@@ -983,13 +1039,7 @@ class NWSProvider:
             if alert.id in distances:
                 distance = _nearer(distances[alert.id], distance)
             distances[alert.id] = distance
-        if unreadable and not self._unreadable:
-            _LOGGER.warning(
-                "nws: %d alert record(s) from NWS could not be read and were set "
-                "aside; the alerts that could be read are unaffected",
-                unreadable,
-            )
-        self._unreadable = bool(unreadable)
+        self._set_aside(unreadable)
         self._last_poll["unreadable_records"] = unreadable
         area = dict(found for found in map(_feature_id, features) if found)
         return _LocalReply(
@@ -999,6 +1049,16 @@ class NWSProvider:
             area=area,
             distances=distances,
         )
+
+    def _set_aside(self, unreadable: int) -> None:
+        """Report records that could not be read, once per run of such polls."""
+        if unreadable and not self._unreadable:
+            _LOGGER.warning(
+                "nws: %d alert record(s) from NWS could not be read and were set "
+                "aside; the alerts that could be read are unaffected",
+                unreadable,
+            )
+        self._unreadable = bool(unreadable)
 
     def _polled(self, stood: str, parts: list[list[str]]) -> None:
         """Record what this poll asked, for ``local_state``.
@@ -1107,9 +1167,7 @@ class NWSProvider:
                 # their absence for their end.
                 raise ProviderError("NWS API returned no list of alerts")
             features.extend(found)
-            pagination = data.get("pagination")
-            following = pagination.get("next") if isinstance(pagination, dict) else None
-            next_url = following if isinstance(following, str) else None
+            next_url = _next_page(data.get("pagination"))
             follows += 1
         return features
 
@@ -1151,20 +1209,32 @@ class NWSProvider:
         async with session.get(url, headers=headers) as resp:
             if resp.status != 200:
                 raise _StatusError(resp.status)
-            try:
-                data: Any = await resp.json()
-            except ValueError as err:
-                # A truncated or non-JSON body. Raised as ProviderError so the
-                # cancellation lookup's best-effort handler and the coordinator
-                # both see a provider failure rather than an unexpected error.
-                raise ProviderError(f"NWS API returned malformed JSON: {err}") from err
+            # Read in pieces and stopped at the ceiling, whatever length was
+            # announced, so the size of a reply is settled before it is held
+            # whole and parsed.
+            body = bytearray()
+            async for chunk in resp.content.iter_chunked(_REPLY_CHUNK):
+                body += chunk
+                if len(body) > MAX_REPLY_BYTES:
+                    raise ProviderError(
+                        f"NWS API reply is larger than {MAX_REPLY_BYTES} bytes"
+                    )
+        try:
+            data: Any = json.loads(body)
+        except (ValueError, RecursionError) as err:
+            # A truncated or non-JSON body. Raised as ProviderError so the
+            # cancellation lookup's best-effort handler and the coordinator
+            # both see a provider failure rather than an unexpected error.
+            raise ProviderError(
+                f"NWS API returned malformed JSON: {type(err).__name__}"
+            ) from err
 
         if not isinstance(data, dict):
             raise ProviderError("NWS API returned JSON that is not an object")
         # NWS sometimes returns error objects with 200 status
         if data.get("type") != "FeatureCollection":
-            problem_type = data.get("type", "unknown")
-            detail = data.get("detail", "")
+            problem_type = _quoted(data.get("type", "unknown"))
+            detail = _quoted(data.get("detail", ""))
             raise ProviderError(f"NWS API returned {problem_type}: {detail}")
 
         return data
