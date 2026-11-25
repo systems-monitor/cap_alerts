@@ -11,6 +11,7 @@ afterwards, and nothing in a file may fail the entry.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -406,8 +407,22 @@ async def test_a_file_that_cannot_be_opened_fails_nothing_and_is_not_touched(
 
     assert len(locks) == 0
     assert len(warnings) == 1
-    assert "could not be opened" in warnings[0]
+    assert "is not a file" in warnings[0]
     assert (path / "kept").read_text() == "x"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes")
+async def test_a_pipe_left_at_the_path_does_not_hold_the_entry_up(hass, path, caplog):
+    """Opening a pipe for reading waits for a writer that never comes. The
+    entry's setup would wait with it."""
+    os.mkfifo(path)
+
+    locks, warnings = await asyncio.wait_for(_reloaded(hass, caplog), timeout=10)
+
+    assert len(locks) == 0
+    assert len(warnings) == 1
+    assert "is not a file" in warnings[0]
+    assert stat.S_ISFIFO(path.stat().st_mode)  # and it is left where it was
 
 
 async def test_a_file_that_may_not_be_read_is_left_as_it_is(
@@ -417,14 +432,14 @@ async def test_a_file_that_may_not_be_read_is_left_as_it_is(
     read is not replaced with an empty one."""
     await _written(hass)
     before = path.read_bytes()
-    opening = Path.open
+    opening = os.open
 
-    def refuse(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-        if self == path and mode == "rb":
+    def refuse(target: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if Path(target) == path and not flags & (os.O_WRONLY | os.O_RDWR):
             raise PermissionError(13, "Permission denied")
-        return opening(self, mode, *args, **kwargs)
+        return opening(target, flags, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", refuse)
+    monkeypatch.setattr(nws_lock_data.os, "open", refuse)
     locks, warnings = await _reloaded(hass, caplog)
     monkeypatch.undo()
 

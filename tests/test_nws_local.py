@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import random
 import threading
+from datetime import timedelta
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -895,17 +896,19 @@ async def test_a_dataset_that_cannot_be_loaded_fails_the_poll_and_sends_nothing(
         ({"gps_loc": "nan,-74.25"}, _LOCAL, "is not usable"),
         ({"gps_loc": "91.5,-74.25"}, _LOCAL, "is not usable"),
         ({"gps_loc": "40.25,-974.25"}, _LOCAL, "is not usable"),
-        (_TRACKER, {**_LOCAL, "radius_km": "100"}, "radius_km is not a number"),
-        (_TRACKER, {**_LOCAL, "radius_km": True}, "radius_km is not a number"),
-        (_TRACKER, {**_LOCAL, "radius_km": None}, "radius_km is not a number"),
+        (_TRACKER, {**_LOCAL, "radius_km": "100"}, "radius_km is not a usable number"),
+        (_TRACKER, {**_LOCAL, "radius_km": True}, "radius_km is not a usable number"),
+        (_TRACKER, {**_LOCAL, "radius_km": None}, "radius_km is not a usable number"),
         (_TRACKER, {**_LOCAL, "radius_km": -1.0}, "is not usable"),
+        (_TRACKER, {**_LOCAL, "radius_km": 10**400}, "radius_km is not a usable"),
+        (_TRACKER, {**_LOCAL, "hysteresis_pct": -(10**400)}, "hysteresis_pct is not"),
         (_TRACKER, {**_LOCAL, "radius_km": float("inf")}, "is not usable"),
         (_TRACKER, {**_LOCAL, "radius_km": float("nan")}, "is not usable"),
         (_TRACKER, {**_LOCAL, "hysteresis_pct": 101.0}, "is not usable"),
         (
             _TRACKER,
             {**_LOCAL, "hysteresis_pct": [50]},
-            "hysteresis_pct is not a number",
+            "hysteresis_pct is not a usable number",
         ),
     ],
 )
@@ -925,25 +928,256 @@ async def test_an_unusable_position_or_setting_fails_without_repeating_it(
     assert str(refused.value) in {
         "NWS local mode: the position could not be read",
         "NWS local mode: the position, radius or hysteresis is not usable",
-        "NWS local mode: radius_km is not a number",
-        "NWS local mode: hysteresis_pct is not a number",
+        "NWS local mode: radius_km is not a usable number",
+        "NWS local mode: hysteresis_pct is not a usable number",
     }
     assert refused.value.__cause__ is None
     assert refused.value.__suppress_context__ or refused.value.__context__ is None
 
 
-async def test_a_position_with_no_zone_in_reach_asks_nothing_and_returns_nothing(
+async def test_out_of_coverage_there_are_no_alerts_and_that_is_not_a_failure(
     lattice, monkeypatch
 ):
-    """Mid-ocean, or abroad: there is nothing to ask about."""
+    """Mid-ocean or abroad is an ordinary place for a tracker to be. Nothing
+    is asked, nothing is returned, and the entry stays available. This is
+    also how an entry starts after a restart away from coverage."""
     service = _NWS(_everywhere())
+    provider = _provider(lattice)
 
-    alerts = await _poll(
-        _provider(lattice), service, monkeypatch, config=_at(10.0, -30.0)
-    )
+    for _ in range(3):
+        assert (
+            await _poll(provider, service, monkeypatch, config=_at(10.0, -30.0)) == []
+        )
 
-    assert alerts == []
     assert service.urls == []
+
+
+async def test_a_tracker_that_travels_out_of_coverage_never_fails_a_poll(
+    lattice, monkeypatch
+):
+    """The request reaches farther than the radius does, so on the way out
+    the last alert has gone out of range before the last zone has gone out
+    of reach. No poll on the way finds alerts held and no zone to ask."""
+    service = _NWS(_everywhere())
+    provider = _provider(lattice)
+    counts = []
+    for step in range(60):
+        position = _at(40.25, -74.25 + 0.4 * step)  # east, 34 km at a time
+        counts.append(len(await _poll(provider, service, monkeypatch, config=position)))
+
+    assert counts[0] > 0
+    assert counts[-1] == 0
+    ended = counts.index(0)
+    assert all(count == 0 for count in counts[ended:])  # and none came back
+
+
+async def test_a_position_that_jumps_out_of_coverage_does_not_end_the_alerts_held(
+    lattice, monkeypatch
+):
+    """A tracker reports a place it is not at. Taking it at its word would
+    end every alert the entry holds and raise them all again on its return.
+    The poll fails, which keeps them, and nothing is asked."""
+    service = _NWS(_everywhere())
+    provider = _provider(lattice)
+    held = len(await _poll(provider, service, monkeypatch))
+    assert held > 0
+    service.urls.clear()
+
+    for _ in range(3):
+        with pytest.raises(ProviderError, match="left every NWS zone") as refused:
+            await _poll(provider, service, monkeypatch, config=_at(0.0, 0.0))
+        assert "0.0" not in str(refused.value)
+
+    assert service.urls == []
+    assert len(await _poll(provider, service, monkeypatch)) == held
+
+
+async def test_a_position_that_stays_out_of_coverage_is_believed_after_a_quarter_hour(
+    lattice, monkeypatch
+):
+    """A flight, with the phone off until landing, is also one step. Once
+    the position has stayed away for fifteen minutes the alerts end, the
+    polls succeed, and a later jump from coverage is held again."""
+    service = _NWS(_everywhere())
+    provider = _provider(lattice)
+    assert len(await _poll(provider, service, monkeypatch)) > 0
+    abroad = _at(10.0, -30.0)
+    with pytest.raises(ProviderError):
+        await _poll(provider, service, monkeypatch, config=abroad)
+    assert provider._left_at is not None
+
+    provider._left_at -= _nws_mod._OUT_OF_REACH_HOLD - timedelta(seconds=30)
+    with pytest.raises(ProviderError):
+        await _poll(provider, service, monkeypatch, config=abroad)  # 14.5 minutes
+    provider._left_at -= timedelta(seconds=31)
+    for _ in range(3):
+        assert await _poll(provider, service, monkeypatch, config=abroad) == []
+
+    assert len(await _poll(provider, service, monkeypatch)) > 0  # home again
+    with pytest.raises(ProviderError):
+        await _poll(provider, service, monkeypatch, config=abroad)
+
+
+@pytest.mark.parametrize("features", [None, "x", 7, {"a": 1}])
+async def test_a_reply_with_no_list_of_alerts_fails_the_poll_as_a_provider_error(
+    lattice, monkeypatch, features
+):
+    """Not read as "no alerts", which the store would take for their end,
+    and not left to raise whatever iterating it raises."""
+
+    async def page(_session, _url, *, user_agent=None):
+        return {"type": "FeatureCollection", "features": features}
+
+    provider = _provider(lattice)
+    monkeypatch.setattr(provider, "_fetch_page", page)
+
+    with pytest.raises(ProviderError, match="no list of alerts"):
+        await provider.async_fetch(None, _TRACKER, _LOCAL)
+
+
+@pytest.mark.parametrize("pagination", [None, "x", 7, ["next"], {"next": 7}, {}])
+async def test_a_reply_whose_link_to_a_next_page_is_not_one_is_read_as_the_last(
+    lattice, monkeypatch, pagination
+):
+    here = _number(*_HOME)
+    asked = []
+
+    async def page(_session, url, *, user_agent=None):
+        asked.append(url)
+        return {
+            "type": "FeatureCollection",
+            "features": [_alert(1, [here])],
+            "pagination": pagination,
+        }
+
+    provider = _provider(lattice)
+    monkeypatch.setattr(provider, "_fetch_page", page)
+    alerts = await provider.async_fetch(None, _TRACKER, _LOCAL)
+
+    assert _events(alerts) == {"0001"}
+    assert len(asked) == 1
+
+
+def _in_range_and_damaged() -> list[dict[str, Any]]:
+    """Records placed here by their zone, damaged where the parser or the
+    stages after it look."""
+    here = _number(*_HOME)
+    damaged = []
+    for index, damage in enumerate(
+        (
+            {"parameters": 7},
+            {"geocode": 7},
+            {"event": ["Tornado Warning"]},
+            {"senderName": {"a": 1}},
+            {"sent": 7},
+            {"expires": []},
+        )
+    ):
+        record = _alert(900 + index, [here])
+        record["properties"].update(damage)
+        damaged.append(record)
+    return damaged
+
+
+_DAMAGED = [
+    {
+        "properties": {
+            "id": "urn:oid:no-event",
+            "affectedZones": ["https://api.weather.gov/zones/forecast/ZZZ997"],
+        }
+    },
+    {
+        "properties": {
+            "event": "Flood Warning",
+            "affectedZones": ["https://api.weather.gov/zones/forecast/ZZZ998"],
+        }
+    },
+    {"properties": {"id": " ", "event": "Flood Warning"}},
+    {"properties": 7},
+    {"properties": None, "geometry": None},
+    {"geometry": {"type": "Polygon", "coordinates": "x"}},
+    {"properties": {"id": 7, "affectedZones": 7, "geocode": 7, "parameters": 7}},
+    {"properties": {"parameters": {"VTEC": {"a": 1}}, "geocode": {"UGC": None}}},
+    {
+        "properties": {
+            "id": "x",
+            "affectedZones": ["https://api.weather.gov/zones/forecast/ZZZ999"],
+            "sent": 7,
+            "expires": [],
+            "geocode": [],
+        }
+    },
+]
+
+
+async def test_records_that_cannot_be_read_are_set_aside_and_reported_once(
+    lattice, monkeypatch, caplog
+):
+    """A record that cannot be placed anywhere is kept as possibly here, so
+    it reaches the parser. The reply covers hundreds of zones: one such
+    record in it must not cost the entry every alert it can read. It is
+    said once, and again only after a poll without one."""
+    here = _number(*_HOME)
+    good = [_alert(1, [here]), _alert(2, [here])]
+    provider = _provider(lattice)
+
+    def warnings() -> int:
+        return sum(
+            "could not be read" in record.getMessage() for record in caplog.records
+        )
+
+    for _ in range(3):
+        alerts = await _poll(provider, _NWS([]), monkeypatch)
+        service = _NWS(good)
+        service.active = [good[0], *_DAMAGED, *_in_range_and_damaged(), good[1]]
+
+        async def page(_session, url, *, user_agent=None, service=service):
+            service.urls.append(url)
+            pool = [] if "message_type" in url else service.active
+            return {"type": "FeatureCollection", "features": pool}
+
+        monkeypatch.setattr(provider, "_fetch_page", page)
+        before = warnings()
+        alerts = await provider.async_fetch(None, _TRACKER, _LOCAL)
+        again = await provider.async_fetch(None, _TRACKER, _LOCAL)
+
+        assert _events(alerts) == _events(again) == {"0001", "0002"}
+        assert warnings() == before + 1  # once for the two polls, not twice
+
+
+async def test_an_alert_for_a_zone_the_dataset_does_not_have_is_still_shown(
+    lattice, monkeypatch, caplog
+):
+    """The other side of setting damage aside: a whole alert that cannot be
+    placed, because its zone is newer than the dataset, may be for here. It
+    is returned, and it is not reported as unreadable."""
+    here = _number(*_HOME)
+    newer = _alert(3, [here])
+    newer["properties"]["affectedZones"] = [f"{_ZONES_URL}/forecast/NYZ999"]
+
+    alerts = await _poll(_provider(lattice), _NWS([newer]), monkeypatch)
+
+    assert _events(alerts) == {"0003"}
+    assert "could not be read" not in caplog.text
+
+
+async def test_a_cancellation_that_cannot_be_read_does_not_stop_one_that_can(
+    lattice, monkeypatch
+):
+    here = _number(*_HOME)
+    provider = _provider(lattice)
+    await _poll(provider, _NWS([_alert(1, [here])]), monkeypatch)
+
+    async def page(_session, url, *, user_agent=None):
+        if "message_type=cancel" in url:
+            found = [*_DAMAGED, 7, None, _alert(1, [here], msg_type="Cancel")]
+            return {"type": "FeatureCollection", "features": found}
+        return {"type": "FeatureCollection", "features": []}
+
+    monkeypatch.setattr(provider, "_fetch_page", page)
+    alerts = await provider.async_fetch(None, _TRACKER, _LOCAL)
+
+    assert [alert.msg_type for alert in alerts] == ["Cancel"]
 
 
 async def test_the_zone_lookups_do_not_run_on_the_event_loop(lattice, monkeypatch):

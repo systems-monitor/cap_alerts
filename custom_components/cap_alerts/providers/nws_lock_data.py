@@ -35,6 +35,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import stat
 from pathlib import Path
 from typing import Any, Final
 
@@ -82,25 +84,41 @@ def _parse(text: str, remember: bool) -> tuple[LockStore, str | None]:
     return LockStore.from_dict(data, remember=remember)
 
 
+def _unread(remember: bool, problem: str) -> tuple[LockStore, str | None, bool]:
+    """No records, for a file that was not read. It is not rewritten: what has
+    not been seen may be whole."""
+    return LockStore(remember=remember), f"{problem}; starting empty", False
+
+
 def _load(path: Path, remember: bool) -> tuple[LockStore, str | None, bool]:
     """Read one file. Returns the records, what was wrong, and whether to rewrite.
 
     Runs in the executor: it reads the disk, and a full file takes a moment
     to check.
     """
+    # Opened without waiting and read only if it is an ordinary file, as the
+    # zone dataset is: a pipe left at the path would otherwise hold the
+    # entry's setup for ever.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        with path.open("rb") as handle:
-            stored = handle.read(MAX_LOCK_FILE_BYTES + 1)
+        descriptor = os.open(path, flags)
     except FileNotFoundError:
         return LockStore(remember=remember), None, False
     except OSError as err:
-        # Not rewritten: what cannot be opened has not been seen, and may be
-        # whole.
-        return (
-            LockStore(remember=remember),
-            f"the file could not be opened ({type(err).__name__}); starting empty",
-            False,
-        )
+        return _unread(remember, f"the file could not be opened ({type(err).__name__})")
+    try:
+        ordinary = stat.S_ISREG(os.fstat(descriptor).st_mode)
+        if ordinary:
+            with os.fdopen(descriptor, "rb") as handle:
+                descriptor = -1  # the handle closes it from here on
+                stored = handle.read(MAX_LOCK_FILE_BYTES + 1)
+    except OSError as err:
+        return _unread(remember, f"the file could not be read ({type(err).__name__})")
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    if not ordinary:
+        return _unread(remember, "what is at the file's path is not a file")
     oversize = None
     if len(stored) > MAX_LOCK_FILE_BYTES:
         oversize = (

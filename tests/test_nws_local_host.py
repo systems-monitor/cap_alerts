@@ -18,6 +18,7 @@ whole to what the parts promise separately:
 from __future__ import annotations
 
 import json
+import threading
 from datetime import timedelta
 from typing import Any
 
@@ -239,6 +240,26 @@ async def test_without_the_dataset_the_entry_is_not_ready_and_nothing_is_sent(
     assert service.urls
 
 
+async def test_an_entry_started_out_of_coverage_loads_with_no_alerts(
+    hass, storage, dataset, service
+):
+    """Home Assistant restarted while the tracker is abroad. By point the
+    entry would wait in setup retry until the tracker came back."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"provider": "nws", "gps_loc": "10.0,-30.0"},
+        options=dict(_OPTIONS),
+        unique_id="nws-local-abroad",
+    )
+    entry.add_to_hass(hass)
+
+    await _set_up(hass, entry)
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert not entry.runtime_data.data
+    assert service.urls == []
+
+
 async def test_unloading_lets_go_of_the_dataset_and_removing_removes_the_file(
     hass, storage, dataset, service
 ):
@@ -257,6 +278,9 @@ async def test_unloading_lets_go_of_the_dataset_and_removing_removes_the_file(
 
     assert not _lock_file(storage, entry).exists()
     assert entry.entry_id not in hass.data[DOMAIN]["nws_local"]
+    # No write scheduled before the removal brings the file back after it.
+    await _after_the_save_delay(hass)
+    assert not _lock_file(storage, entry).exists()
 
 
 async def test_two_entries_share_one_dataset_and_keep_separate_records(
@@ -379,6 +403,35 @@ async def test_a_poll_still_running_at_unload_cannot_take_the_dataset_up_again(
     assert not async_get_zone_data(hass).loaded
     with pytest.raises(ProviderError, match="being unloaded"):
         await local.zones()
+    assert not async_get_zone_data(hass).loaded
+
+
+async def test_an_unload_while_the_dataset_is_being_read_does_not_leave_it_held(
+    hass, storage, dataset, lattice, monkeypatch
+):
+    """The first poll is reading the file when the entry is unloaded. The
+    read finishes afterwards; what it read must be let go of, and the poll
+    must fail."""
+    reading, finish = threading.Event(), threading.Event()
+
+    def slow(_path):
+        reading.set()
+        assert finish.wait(10)
+        return lattice, next(iter(nws_zone_data.KNOWN_ZONE_DATA))
+
+    monkeypatch.setattr(nws_zone_data, "read_verified", slow)
+    provider = NWSProvider()
+    host = NWSLocalHost(hass, "entry-x")
+    await host.async_attach(provider)
+    assert provider.local is not None
+    poll = hass.async_create_task(provider.local.zones())
+    assert await hass.async_add_executor_job(reading.wait, 10)
+
+    await host.async_detach()
+    finish.set()
+
+    with pytest.raises(ProviderError, match="being unloaded"):
+        await poll
     assert not async_get_zone_data(hass).loaded
 
 

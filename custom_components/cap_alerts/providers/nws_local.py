@@ -89,10 +89,16 @@ class NWSLocalHost:
             # A poll still running as the entry unloads must not take the
             # dataset up again: nothing would let go of it.
             raise ProviderError("NWS local mode: the entry is being unloaded")
+        zone_data = async_get_zone_data(self._hass)
         try:
-            return await async_get_zone_data(self._hass).async_acquire(self._entry_id)
+            zones = await zone_data.async_acquire(self._entry_id)
         except ZoneDataUnavailableError as err:
             raise ProviderError(str(err)) from err
+        if self._detached:
+            # The entry was unloaded while the file was being read.
+            zone_data.release(self._entry_id)
+            raise ProviderError("NWS local mode: the entry is being unloaded")
+        return zones
 
     @callback
     def _async_lock_settled(self) -> None:

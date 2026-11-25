@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -81,6 +81,25 @@ _SHORTEST_HALVED = 50
 # send one request it knows will fail on every poll, and with no end to it a
 # single passing failure would double the entry's requests until a restart.
 _HALVING_REMEMBERED = timedelta(hours=24)
+# A position with no zone within reach is outside the service's coverage,
+# which is an ordinary place to be: there are no alerts there, and the poll
+# says so. The one case that is not ordinary is a position that leaves
+# coverage in a single step while alerts are held, which is what a tracker
+# reporting a place it is not at looks like. Those alerts are held for this
+# long before the position is believed.
+_OUT_OF_REACH_HOLD = timedelta(minutes=15)
+
+
+# What reading a record that is not shaped as an alert can raise.
+_UNREADABLE = (
+    AttributeError,
+    IndexError,
+    KeyError,
+    OverflowError,
+    RecursionError,
+    TypeError,
+    ValueError,
+)
 
 
 class _StatusError(ProviderError):
@@ -139,8 +158,12 @@ def _setting(options: Mapping[str, Any], key: str, default: float) -> float:
     """A number from the options, or ``ProviderError`` naming the setting."""
     value = options.get(key, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ProviderError(f"NWS local mode: {key} is not a number")
-    return float(value)
+        raise ProviderError(f"NWS local mode: {key} is not a usable number")
+    try:
+        return float(value)
+    except OverflowError:
+        # A whole number too long to be a distance or a percentage.
+        raise ProviderError(f"NWS local mode: {key} is not a usable number") from None
 
 
 def _feature_id(feature: Any) -> tuple[str, str] | None:
@@ -150,12 +173,52 @@ def _feature_id(feature: Any) -> tuple[str, str] | None:
         return None
     try:
         ident = _compute_alert_id(props)
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+    except _UNREADABLE:
         # A record too damaged to identify. It is one of hundreds for the
         # area, most of them beyond the radius, and must not fail the poll.
         return None
     expires = props.get("expires")
     return ident, expires if isinstance(expires, str) else ""
+
+
+def _names_an_alert(feature: Any) -> bool:
+    """Whether a record that could not be placed is at least an alert.
+
+    ``place_alerts`` keeps what it cannot place, so that an alert for a zone
+    newer than the dataset is shown and not lost. A record with no address
+    of its own or no event is not that: it is damage, and the parser would
+    turn it into an alert with nothing in it.
+    """
+    props = feature.get("properties") if isinstance(feature, dict) else None
+    if not isinstance(props, dict):
+        return False
+    ident, event = props.get("id"), props.get("event")
+    return (
+        isinstance(ident, str)
+        and bool(ident.strip())
+        and isinstance(event, str)
+        and bool(event.strip())
+    )
+
+
+# The fields of an alert that are text. The parser copies them from the
+# record as they come.
+_TEXT_FIELDS = tuple(
+    field.name for field in fields(CAPAlert) if field.type in ("str", "str | None")
+)
+
+
+def _text_is_text(alert: CAPAlert) -> bool:
+    """Whether every text field of a parsed alert holds text, or nothing.
+
+    A record with a list or a number where its event or its sender should
+    be parses, and then fails the stages after parsing, which sort and group
+    alerts by those fields: one such record would fail the poll.
+    """
+    return all(
+        value is None or isinstance(value, str)
+        for value in (getattr(alert, name) for name in _TEXT_FIELDS)
+    )
 
 
 def _carry_over(
@@ -372,6 +435,14 @@ class NWSProvider:
         # when a shorter one learned from a halving stops applying.
         self._limit = REQUEST_LIMIT
         self._limit_until: datetime | None = None
+        # Local mode only: whether the last poll set a record aside as
+        # unreadable, so that a record NWS keeps publishing is reported once
+        # and not on every poll.
+        self._unreadable = False
+        # Local mode only: how many alerts the last poll returned, and when
+        # the position was first found out of reach of every zone.
+        self._in_range = 0
+        self._left_at: datetime | None = None
 
     @property
     def name(self) -> str:
@@ -493,6 +564,8 @@ class NWSProvider:
         # either: it left the set because the position moved away from it,
         # and the store has dropped it by then.
         beyond = local.beyond if local is not None else set()
+        if local is not None:
+            self._in_range = len(alerts)
         active_ids = {a.id for a in alerts}
         cancellations = await self._fetch_cancellations(
             session,
@@ -594,7 +667,15 @@ class NWSProvider:
 
         out: list[CAPAlert] = []
         for feature in features:
-            alert = _parse_feature(feature)
+            try:
+                alert = _parse_feature(feature)
+            except _UNREADABLE:
+                if parts is None:
+                    raise
+                # In local mode the lookup covers hundreds of zones. A record
+                # in it that cannot be read ends nothing, and must not stop
+                # the cancellations that can be read from ending theirs.
+                continue
             if alert.id in previously_tracked and alert.id not in active_ids:
                 out.append(alert)
         return out
@@ -673,8 +754,6 @@ class NWSProvider:
             codes = request_codes(
                 zones, *lock.centre, lock.request_radius_km(poll.radius_km)
             )
-            if not codes:
-                _LOGGER.debug("nws: no zone is within reach, so nothing is asked")
             return split_codes(codes, limit)
 
         loop = asyncio.get_running_loop()
@@ -687,6 +766,22 @@ class NWSProvider:
             ) from None
         if local.after_lock is not None:
             local.after_lock()
+        if not parts:
+            # Out of coverage: far out at sea, or abroad. Nothing is asked.
+            # A traveller gets there with no alert left in range, because
+            # the request reaches farther than the radius does. Arriving
+            # with alerts still held means the position jumped (see
+            # ``_OUT_OF_REACH_HOLD``); the poll fails, which keeps them, until
+            # the position has stayed away long enough to be believed.
+            if self._left_at is None:
+                self._left_at = now
+            if self._in_range and now - self._left_at < _OUT_OF_REACH_HOLD:
+                raise ProviderError(
+                    "NWS local mode: the position left every NWS zone in one "
+                    "step; holding its alerts until it has stayed away"
+                )
+            return _LocalReply(alerts=[], parts=[], beyond=set(), area={})
+        self._left_at = None
 
         features = await self._zone_features(
             session, f"{NWS_API_BASE}?zone=", parts, user_agent=user_agent
@@ -705,7 +800,31 @@ class NWSProvider:
             raise ProviderError(
                 "NWS local mode: the alerts could not be placed"
             ) from None
-        alerts = [_parse_feature(where.feature) for where in placed]
+        # One of these records failing to parse must not fail the poll: the
+        # reply covers the whole area asked about, and a record that cannot
+        # be placed at all is kept by ``place_alerts`` as possibly here.
+        alerts = []
+        unreadable = 0
+        for where in placed:
+            if where.distance_km is None and not _names_an_alert(where.feature):
+                unreadable += 1
+                continue
+            try:
+                alert = _parse_feature(where.feature)
+            except _UNREADABLE:
+                unreadable += 1
+                continue
+            if _text_is_text(alert):
+                alerts.append(alert)
+            else:
+                unreadable += 1
+        if unreadable and not self._unreadable:
+            _LOGGER.warning(
+                "nws: %d alert record(s) from NWS could not be read and were set "
+                "aside; the alerts that could be read are unaffected",
+                unreadable,
+            )
+        self._unreadable = bool(unreadable)
         area = dict(found for found in map(_feature_id, features) if found)
         return _LocalReply(
             alerts=alerts,
@@ -803,8 +922,15 @@ class NWSProvider:
         next_url: str | None = url
         while next_url and follows <= MAX_PAGINATION_FOLLOWS:
             data = await self._fetch_page(session, next_url, user_agent=user_agent)
-            features.extend(data.get("features", []))
-            next_url = data.get("pagination", {}).get("next")
+            found = data.get("features", [])
+            if not isinstance(found, list):
+                # Reported, not read as "no alerts": the store would take
+                # their absence for their end.
+                raise ProviderError("NWS API returned no list of alerts")
+            features.extend(found)
+            pagination = data.get("pagination")
+            following = pagination.get("next") if isinstance(pagination, dict) else None
+            next_url = following if isinstance(following, str) else None
             follows += 1
         return features
 
