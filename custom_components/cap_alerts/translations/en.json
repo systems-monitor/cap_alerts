@@ -36,16 +36,22 @@
       "nws_gps_loc": {
         "title": "NWS GPS Location",
         "data": {
-          "gps_loc": "GPS Coordinates"
+          "gps_loc": "GPS Coordinates",
+          "local_zones": "Do not send coordinates to NWS"
         },
         "data_description": {
-          "gps_loc": "Latitude,Longitude (e.g. 40.1234,-83.5678)"
+          "gps_loc": "Latitude,Longitude (e.g. 40.1234,-83.5678)",
+          "local_zones": "Off: NWS is asked whether it serves this position, and then about this exact position on every poll. On: nothing is sent to NWS now, the position is checked against the zone data on this system, and each poll asks about the forecast zones around an offset position 24 km (15 miles) or more away. Needs the NWS zone data file on this system. The radius is set in the entry's options."
         }
       },
       "nws_gps_tracker": {
         "title": "NWS GPS Tracker",
         "data": {
-          "tracker_entity": "Tracker Entity"
+          "tracker_entity": "Tracker Entity",
+          "local_zones": "Do not send coordinates to NWS"
+        },
+        "data_description": {
+          "local_zones": "Off: NWS is asked about the tracker's exact position on every poll, from the first one. On: each poll asks about the forecast zones around an offset position 24 km (15 miles) or more from the tracker, and this system works out which alerts apply. Needs the NWS zone data file on this system. The radius and the other settings are in the entry's options."
         }
       },
       "eccc": {
@@ -624,7 +630,8 @@
       "unknown_bbk_region": "warnung.bund.de has no district under this Regionalschlüssel. Check the code on the NINA app's region page.",
       "unknown_country_feed": "MeteoAlarm no longer publishes a feed for this country. Pick another, or report it so the country list can be updated.",
       "unknown_wmo_source": "The WMO registry has no source under this ID, and the mirror does not serve one either. Pick one from the list, or check the ID against severeweather.wmo.int.",
-      "unknown_zone": "No such NWS zone. The format is right, but the National Weather Service does not publish a zone with that ID — check it at weather.gov/zones."
+      "unknown_zone": "No such NWS zone. The format is right, but the National Weather Service does not publish a zone with that ID — check it at weather.gov/zones.",
+      "zone_data_unavailable": "The NWS zone data file is not on this system, or could not be used. Without it coordinates would have to be sent, so nothing was created or changed."
     },
     "abort": {
       "already_configured": "This location is already set up. Reconfigure the existing entry instead of adding a second one for the same scope.",

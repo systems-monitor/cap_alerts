@@ -28,6 +28,8 @@ from ..const import (
     DEFAULT_HYSTERESIS_PCT,
     DEFAULT_RADIUS_KM,
 )
+from ..providers.gps import parse_gps
+from ..providers.nws_matching import nearby_zones
 from ..providers.nws_offset import MILE_KM
 from ..providers.nws_zone_data import ZoneDataUnavailableError, async_get_zone_data
 from ..schema import vol
@@ -96,19 +98,36 @@ class NWSFlowMixin(ScopedEntryFlowMixin):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
+        local = bool(user_input and user_input.get(CONF_LOCAL_ZONES))
         if user_input is not None:
             gps, err = _validate_gps(user_input[CONF_GPS_LOC])
             if err:
                 errors["base"] = err
             else:
                 data = {CONF_PROVIDER: "nws", CONF_GPS_LOC: gps}
-                if err := await self._async_validate_scope(data):
+                # Local mode (#316): the position is checked against the
+                # zone dataset here. Asking NWS whether it serves the point
+                # would send the point.
+                if local:
+                    err = await _async_local_position_error(
+                        self.hass, gps, DEFAULT_RADIUS_KM
+                    )
+                else:
+                    err = await self._async_validate_scope(data)
+                if err:
                     errors["base"] = err
                 else:
-                    return await self._async_create_scoped_entry(data)
+                    return await self._async_create_scoped_entry(
+                        data, {CONF_LOCAL_ZONES: True} if local else None
+                    )
+        # A form shown again keeps what was entered. A box that came back
+        # unticked after an error would send the coordinates on the next try.
+        entered = user_input.get(CONF_GPS_LOC) if user_input else None
         return self.async_show_form(
             step_id="nws_gps_loc",
-            data_schema=_gps_schema(_home_gps(self.hass)),
+            data_schema=_gps_schema(entered or _home_gps(self.hass)).extend(
+                {vol.Optional(CONF_LOCAL_ZONES, default=local): bool}
+            ),
             errors=errors,
         )
 
@@ -116,15 +135,27 @@ class NWSFlowMixin(ScopedEntryFlowMixin):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
+        local = bool(user_input and user_input.get(CONF_LOCAL_ZONES))
         if user_input is not None:
             data = {
                 CONF_PROVIDER: "nws",
                 CONF_TRACKER_ENTITY: user_input[CONF_TRACKER_ENTITY],
             }
-            return await self._async_create_scoped_entry(data)
+            # Local mode (#316) chosen here, and not afterwards in the
+            # options, so that the entry's first poll does not send the
+            # tracker's position.
+            if local and (err := await _async_zone_data_error(self.hass)):
+                errors["base"] = err
+            else:
+                return await self._async_create_scoped_entry(
+                    data, {CONF_LOCAL_ZONES: True} if local else None
+                )
+        entered = user_input.get(CONF_TRACKER_ENTITY) if user_input else None
         return self.async_show_form(
             step_id="nws_gps_tracker",
-            data_schema=_tracker_schema(),
+            data_schema=_tracker_schema(entered).extend(
+                {vol.Optional(CONF_LOCAL_ZONES, default=local): bool}
+            ),
             errors=errors,
         )
 
@@ -181,7 +212,19 @@ class NWSFlowMixin(ScopedEntryFlowMixin):
                 errors["base"] = err
             else:
                 new_data = {CONF_PROVIDER: "nws", CONF_GPS_LOC: gps}
-                if err := await self._async_validate_scope(new_data):
+                # An entry in local mode (#316) does not send its new
+                # position to NWS to have it checked either.
+                if entry.options.get(CONF_LOCAL_ZONES):
+                    err = await _async_local_position_error(
+                        self.hass,
+                        gps,
+                        _stored_number(
+                            entry.options, CONF_RADIUS_KM, DEFAULT_RADIUS_KM
+                        ),
+                    )
+                else:
+                    err = await self._async_validate_scope(new_data)
+                if err:
                     errors["base"] = err
                 else:
                     return await self._async_update_scoped_entry(entry, new_data)
@@ -219,8 +262,10 @@ class NWSFlowMixin(ScopedEntryFlowMixin):
 # stored as ``radius_km``: every distance in the code is in kilometres.
 CONF_RADIUS = "radius"
 
-# Who holds the zone dataset while an options form checks that it can be used.
+# Who holds the zone dataset while a form checks that it can be used.
 _OPTIONS_HOLDER = "options-flow"
+# No two places are farther apart; the provider reads a wider radius as this.
+_FARTHEST_KM = 20_000.0
 
 
 def _in_miles(hass: HomeAssistant) -> bool:
@@ -320,11 +365,46 @@ async def async_validate_options(
     ):
         return "invalid_radius"
     if user_input.get(CONF_LOCAL_ZONES):
-        zone_data = async_get_zone_data(hass)
-        try:
-            await zone_data.async_acquire(_OPTIONS_HOLDER)
-        except ZoneDataUnavailableError:
-            return "zone_data_unavailable"
-        finally:
-            zone_data.release(_OPTIONS_HOLDER)
+        return await _async_zone_data_error(hass)
     return None
+
+
+async def _async_zone_data_error(hass: HomeAssistant) -> str | None:
+    """``zone_data_unavailable`` when the dataset cannot be used, else ``None``."""
+    zone_data = async_get_zone_data(hass)
+    try:
+        await zone_data.async_acquire(_OPTIONS_HOLDER)
+    except ZoneDataUnavailableError:
+        return "zone_data_unavailable"
+    finally:
+        zone_data.release(_OPTIONS_HOLDER)
+    return None
+
+
+async def _async_local_position_error(
+    hass: HomeAssistant, gps: str, radius_km: float
+) -> str | None:
+    """Check a fixed position against the zone dataset, and never with NWS.
+
+    What asking NWS answers is whether the point is one it serves. The same
+    is worked out here: whether any zone is within the entry's radius of the
+    position, so that the entry can ever have an alert. A position typed
+    with a sign missing is far from every zone and is refused, as NWS
+    refuses it.
+    """
+    position = parse_gps(gps)
+    if position is None:
+        return "invalid_gps"
+    zone_data = async_get_zone_data(hass)
+    try:
+        zones = await zone_data.async_acquire(_OPTIONS_HOLDER)
+        near = await hass.async_add_executor_job(
+            nearby_zones, zones, position[0], position[1], min(radius_km, _FARTHEST_KM)
+        )
+    except ZoneDataUnavailableError:
+        return "zone_data_unavailable"
+    except ValueError:
+        return "invalid_gps"
+    finally:
+        zone_data.release(_OPTIONS_HOLDER)
+    return None if near else "point_not_served"
