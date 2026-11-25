@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -35,8 +35,14 @@ from .gps import parse_gps
 from .nws_conventions import CONVENTIONS as _CONVENTIONS
 from .nws_conventions import NWS_MARINE_UGC_PREFIXES as _NWS_MARINE_UGC_PREFIXES
 from .nws_conventions import _parse_vtec
-from .nws_matching import REQUEST_LIMIT, place_alerts, request_codes, split_codes
-from .nws_offset import TRACKER_MIN_HOLD_KM, LockStore
+from .nws_matching import (
+    REQUEST_LIMIT,
+    nearby_zones,
+    place_alerts,
+    request_codes,
+    split_codes,
+)
+from .nws_offset import TRACKER_MIN_HOLD_KM, LockStore, hold_km, offset_range_km
 from .nws_zones import ZoneSet
 
 _LOGGER = logging.getLogger(__name__)
@@ -81,13 +87,18 @@ _SHORTEST_HALVED = 50
 # send one request it knows will fail on every poll, and with no end to it a
 # single passing failure would double the entry's requests until a restart.
 _HALVING_REMEMBERED = timedelta(hours=24)
-# A position with no zone within reach is outside the service's coverage,
-# which is an ordinary place to be: there are no alerts there, and the poll
-# says so. The one case that is not ordinary is a position that leaves
-# coverage in a single step while alerts are held, which is what a tracker
-# reporting a place it is not at looks like. Those alerts are held for this
-# long before the position is believed.
+# A position with no zone near it is outside the service's coverage, which is
+# an ordinary place to be: there are no alerts there, nothing is asked, and
+# the poll says so. A traveller gets there with no alert left in range. The
+# one case that is not ordinary is a position that leaves coverage in a
+# single step while alerts are held, which is what a tracker reporting a
+# place it is not at looks like, and also what a flight looks like. It cannot
+# be told which. For this long the entry goes on answering for the last
+# position it believed, with live data, so that a warning issued there in the
+# meantime still arrives; after it, the new position is believed.
 _OUT_OF_REACH_HOLD = timedelta(minutes=15)
+# The widest circle the zone lookup accepts.
+_WIDEST_KM = 100_000.0
 
 
 # What reading a record that is not shaped as an alert can raise.
@@ -443,6 +454,9 @@ class NWSProvider:
         # the position was first found out of reach of every zone.
         self._in_range = 0
         self._left_at: datetime | None = None
+        # Local mode only: the last position found within coverage. Kept in
+        # memory and nowhere else.
+        self._believed: tuple[float, float] | None = None
 
     @property
     def name(self) -> str:
@@ -742,46 +756,67 @@ class NWSProvider:
             self._limit, self._limit_until = REQUEST_LIMIT, None
         limit = self._limit
 
+        loop = asyncio.get_running_loop()
+        nothing = _LocalReply(alerts=[], parts=[], beyond=set(), area={})
+        unusable = "NWS local mode: the position, radius or hysteresis is not usable"
+
+        def covered() -> bool:
+            # Whether any zone is near enough that a request for this
+            # position could name it, wherever its offset fell: the radius,
+            # the hold, and the largest offset twice over. Worked out here
+            # from the position, and nothing of it is sent.
+            _smallest, largest = offset_range_km(poll.radius_km)
+            hold = max(hold_km(poll.radius_km, poll.hysteresis_pct), poll.min_hold_km)
+            widest = min(poll.radius_km + 2 * largest + hold, _WIDEST_KM)
+            return bool(nearby_zones(zones, poll.lat, poll.lon, widest))
+
+        try:
+            in_coverage = await loop.run_in_executor(None, covered)
+        except ValueError:
+            # The reason names the value refused, which may be the position.
+            raise ProviderError(unusable) from None
+        if in_coverage:
+            self._left_at = None
+            self._believed = (poll.lat, poll.lon)
+        else:
+            if self._left_at is None:
+                self._left_at = now
+            if (
+                not self._in_range
+                or self._believed is None
+                or now - self._left_at >= _OUT_OF_REACH_HOLD
+            ):
+                # Out of coverage, with nothing held or for long enough to
+                # be believed. No lock record is made for such a position.
+                return nothing
+            # See ``_OUT_OF_REACH_HOLD``: answer for the last believed
+            # position. What is asked is what was asked before the step.
+            poll = replace(poll, lat=self._believed[0], lon=self._believed[1])
+        position = poll
+
         def calculate() -> list[list[str]]:
             lock = locks.lock_for(
-                poll.lat,
-                poll.lon,
-                radius_km=poll.radius_km,
-                hysteresis_pct=poll.hysteresis_pct,
+                position.lat,
+                position.lon,
+                radius_km=position.radius_km,
+                hysteresis_pct=position.hysteresis_pct,
                 today=today,
-                min_hold_km=poll.min_hold_km,
+                min_hold_km=position.min_hold_km,
             )
             codes = request_codes(
-                zones, *lock.centre, lock.request_radius_km(poll.radius_km)
+                zones, *lock.centre, lock.request_radius_km(position.radius_km)
             )
             return split_codes(codes, limit)
 
-        loop = asyncio.get_running_loop()
         try:
             parts = await loop.run_in_executor(None, calculate)
         except ValueError:
-            # The reason names the value refused, which may be the position.
-            raise ProviderError(
-                "NWS local mode: the position, radius or hysteresis is not usable"
-            ) from None
+            raise ProviderError(unusable) from None
         if local.after_lock is not None:
             local.after_lock()
         if not parts:
-            # Out of coverage: far out at sea, or abroad. Nothing is asked.
-            # A traveller gets there with no alert left in range, because
-            # the request reaches farther than the radius does. Arriving
-            # with alerts still held means the position jumped (see
-            # ``_OUT_OF_REACH_HOLD``); the poll fails, which keeps them, until
-            # the position has stayed away long enough to be believed.
-            if self._left_at is None:
-                self._left_at = now
-            if self._in_range and now - self._left_at < _OUT_OF_REACH_HOLD:
-                raise ProviderError(
-                    "NWS local mode: the position left every NWS zone in one "
-                    "step; holding its alerts until it has stayed away"
-                )
-            return _LocalReply(alerts=[], parts=[], beyond=set(), area={})
-        self._left_at = None
+            # Zones are near, and none is within reach of the centre drawn.
+            return nothing
 
         features = await self._zone_features(
             session, f"{NWS_API_BASE}?zone=", parts, user_agent=user_agent

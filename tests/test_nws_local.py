@@ -35,6 +35,7 @@ from custom_components.cap_alerts.providers import nws as _nws_mod
 from custom_components.cap_alerts.providers.nws import LocalZones, NWSProvider
 from custom_components.cap_alerts.providers.nws_matching import (
     REQUEST_LIMIT,
+    nearby_zones,
     place_alerts,
     request_codes,
 )
@@ -971,51 +972,118 @@ async def test_a_tracker_that_travels_out_of_coverage_never_fails_a_poll(
     assert all(count == 0 for count in counts[ended:])  # and none came back
 
 
-async def test_a_position_that_jumps_out_of_coverage_does_not_end_the_alerts_held(
+def _active(service: _NWS) -> list[tuple[str, tuple[str, ...]]]:
+    return [seen for seen in service.shape() if seen[0] == "active"]
+
+
+async def test_a_jump_out_of_coverage_is_answered_for_the_last_place_believed(
     lattice, monkeypatch
 ):
-    """A tracker reports a place it is not at. Taking it at its word would
-    end every alert the entry holds and raise them all again on its return.
-    The poll fails, which keeps them, and nothing is asked."""
+    """A tracker reports a place it is not at, far outside coverage, while
+    the entry holds alerts. Taking it at its word would end them all and
+    raise them again on its return. Failing the polls would keep them and
+    miss anything new. So the entry goes on asking and answering for the
+    last position it believed: the same request as before the step, the
+    same alerts, and a warning issued at home in the meantime arrives."""
+    here = _number(*_HOME)
     service = _NWS(_everywhere())
     provider = _provider(lattice)
-    held = len(await _poll(provider, service, monkeypatch))
-    assert held > 0
-    service.urls.clear()
+    before = _events(await _poll(provider, service, monkeypatch))
+    asked = _active(service)
+    assert before
 
     for _ in range(3):
-        with pytest.raises(ProviderError, match="left every NWS zone") as refused:
-            await _poll(provider, service, monkeypatch, config=_at(0.0, 0.0))
-        assert "0.0" not in str(refused.value)
+        service.urls.clear()
+        alerts = await _poll(provider, service, monkeypatch, config=_at(0.0, 0.0))
+        assert _events(alerts) == before
+        assert _active(service) == asked
 
-    assert service.urls == []
-    assert len(await _poll(provider, service, monkeypatch)) == held
+    service.active = [*service.active, _alert(777, [here])]
+    alerts = await _poll(provider, service, monkeypatch, config=_at(0.0, 0.0))
+    assert _events(alerts) == before | {"0777"}
+    # No lock record was made for the place the tracker was not at.
+    assert provider.local is not None
+    assert len(provider.local.locks) == 1
 
 
 async def test_a_position_that_stays_out_of_coverage_is_believed_after_a_quarter_hour(
     lattice, monkeypatch
 ):
-    """A flight, with the phone off until landing, is also one step. Once
-    the position has stayed away for fifteen minutes the alerts end, the
-    polls succeed, and a later jump from coverage is held again."""
+    """A flight, with the phone off until landing, is the same single step.
+    Once the position has stayed away for fifteen minutes it is believed:
+    the alerts end, nothing more is asked, and no poll has failed on the
+    way. A later step out of coverage is treated the same again."""
     service = _NWS(_everywhere())
     provider = _provider(lattice)
-    assert len(await _poll(provider, service, monkeypatch)) > 0
+    held = len(await _poll(provider, service, monkeypatch))
     abroad = _at(10.0, -30.0)
-    with pytest.raises(ProviderError):
-        await _poll(provider, service, monkeypatch, config=abroad)
+    assert len(await _poll(provider, service, monkeypatch, config=abroad)) == held
     assert provider._left_at is not None
 
     provider._left_at -= _nws_mod._OUT_OF_REACH_HOLD - timedelta(seconds=30)
-    with pytest.raises(ProviderError):
-        await _poll(provider, service, monkeypatch, config=abroad)  # 14.5 minutes
+    assert len(await _poll(provider, service, monkeypatch, config=abroad)) == held
     provider._left_at -= timedelta(seconds=31)
+    service.urls.clear()
     for _ in range(3):
         assert await _poll(provider, service, monkeypatch, config=abroad) == []
+    assert service.urls == []
 
-    assert len(await _poll(provider, service, monkeypatch)) > 0  # home again
-    with pytest.raises(ProviderError):
-        await _poll(provider, service, monkeypatch, config=abroad)
+    assert len(await _poll(provider, service, monkeypatch)) == held  # home again
+    assert len(await _poll(provider, service, monkeypatch, config=abroad)) == held
+
+
+async def test_when_the_alerts_held_end_there_is_nothing_left_to_hold(
+    lattice, monkeypatch
+):
+    """The hold is for the alerts. If they end during it, the position is
+    out of coverage with nothing held, and that is an ordinary poll."""
+    here = _number(*_HOME)
+    provider = _provider(lattice)
+    assert len(await _poll(provider, _NWS([_alert(1, [here])]), monkeypatch)) == 1
+    quiet = _NWS([])
+
+    assert await _poll(provider, quiet, monkeypatch, config=_at(0.0, 0.0)) == []
+    assert len(_active(quiet)) == 1  # asked once more for home, and it was over
+    quiet.urls.clear()
+    assert await _poll(provider, quiet, monkeypatch, config=_at(0.0, 0.0)) == []
+    assert quiet.urls == []
+
+
+async def test_a_jump_out_of_coverage_draws_nothing_with_remembering_off(
+    lattice, monkeypatch
+):
+    """With remembering off the store holds one record. A record made for
+    the place the tracker was not at would have replaced the one for home,
+    and home would have been drawn again on the tracker's return."""
+    service = _NWS(_everywhere())
+    provider = _provider(lattice, remember=False)
+    await _poll(provider, service, monkeypatch)
+    asked = _active(service)
+
+    for position in (_at(0.0, 0.0), _at(*_HOME), _at(0.0, 0.0), _at(*_HOME)):
+        service.urls.clear()
+        await _poll(provider, service, monkeypatch, config=position)
+        assert _active(service) == asked
+
+
+@pytest.mark.parametrize("miles", [100, 250])
+async def test_a_jump_inside_coverage_is_an_ordinary_poll(lattice, monkeypatch, miles):
+    """A phone switched off for two days and switched on a hundred miles
+    away. Nothing is held and nothing waits: that poll returns the alerts
+    of the new place, a tornado warning there included."""
+    pool = _everywhere()
+    service = _NWS(pool)
+    provider = _provider(lattice)
+    await _poll(provider, service, monkeypatch)
+    there = displaced(*_HOME, miles * 1.609344, 250.0)
+    warning = _alert(888, [_number(*there)])
+    service.active = [*pool, warning]
+
+    alerts = await _poll(provider, service, monkeypatch, config=_at(*there))
+
+    assert _events(alerts) == _placed_here(lattice, service.active, *there)
+    assert "0888" in _events(alerts)
+    assert provider._left_at is None
 
 
 @pytest.mark.parametrize("features", [None, "x", 7, {"a": 1}])
@@ -1191,9 +1259,10 @@ async def test_the_zone_lookups_do_not_run_on_the_event_loop(lattice, monkeypatc
 
         return call
 
+    monkeypatch.setattr(_nws_mod, "nearby_zones", recording(nearby_zones))
     monkeypatch.setattr(_nws_mod, "request_codes", recording(request_codes))
     monkeypatch.setattr(_nws_mod, "place_alerts", recording(place_alerts))
 
     await _poll(_provider(lattice), _NWS(_everywhere()), monkeypatch)
 
-    assert where == [False, False]
+    assert where == [False, False, False]
