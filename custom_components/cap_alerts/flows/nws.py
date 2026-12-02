@@ -281,11 +281,11 @@ def _stored_number(options: Mapping[str, Any], key: str, default: float) -> floa
 
 
 def local_options_schema(hass: HomeAssistant, entry: ConfigEntry) -> OptionsSchema:
-    """The local-mode fields, for an entry located by coordinates.
+    """The local-mode fields, for an entry located by coordinates or a tracker.
 
     An entry configured by zone already asks by zone and gets none. A fixed
-    location does not move, so it has no hysteresis and one lock record, and
-    is not asked about either.
+    location does not move, so it gets the switch and the radius only: the
+    hysteresis and the remembering of lock records are for trackers.
     """
     data, options = entry.data, entry.options
     if data.get(CONF_ZONE_ID) or not (
@@ -409,11 +409,11 @@ async def _async_local_position_error(
                 nearby_zones(zones, lat, lon, reach)
             )
 
-        near = await hass.async_add_executor_job(served)
+        is_served = await hass.async_add_executor_job(served)
     except ZoneDataUnavailableError:
         return "zone_data_unavailable"
     except ValueError:
         return "invalid_gps"
     finally:
         zone_data.release(_OPTIONS_HOLDER)
-    return None if near else "point_not_served"
+    return None if is_served else "point_not_served"
