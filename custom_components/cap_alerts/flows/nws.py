@@ -29,7 +29,7 @@ from ..const import (
     DEFAULT_RADIUS_KM,
 )
 from ..providers.gps import parse_gps
-from ..providers.nws_matching import nearby_zones
+from ..providers.nws_matching import matching_zones, nearby_zones
 from ..providers.nws_offset import MILE_KM
 from ..providers.nws_zone_data import ZoneDataUnavailableError, async_get_zone_data
 from ..schema import vol
@@ -387,10 +387,10 @@ async def _async_local_position_error(
     """Check a fixed position against the zone dataset, and never with NWS.
 
     What asking NWS answers is whether the point is one it serves. The same
-    is worked out here: whether any zone is within the entry's radius of the
-    position, so that the entry can ever have an alert. A position typed
-    with a sign missing is far from every zone and is refused, as NWS
-    refuses it.
+    is worked out here: whether the position is in a zone, counted as an
+    alert is counted, or any zone is within the entry's radius of it, so that
+    the entry can ever have an alert. A position typed with a sign missing is
+    far from every zone and is refused, as NWS refuses it.
     """
     position = parse_gps(gps)
     if position is None:
@@ -398,9 +398,18 @@ async def _async_local_position_error(
     zone_data = async_get_zone_data(hass)
     try:
         zones = await zone_data.async_acquire(_OPTIONS_HOLDER)
-        near = await hass.async_add_executor_job(
-            nearby_zones, zones, position[0], position[1], min(radius_km, _FARTHEST_KM)
-        )
+        lat, lon = position
+        reach = min(radius_km, _FARTHEST_KM)
+
+        def served() -> bool:
+            # At radius 0 nothing is "nearby": the position has to be in a
+            # zone, and ``matching_zones`` allows it the same few hundred
+            # metres past a simplified outline that placing an alert does.
+            return bool(matching_zones(zones, lat, lon)) or bool(
+                nearby_zones(zones, lat, lon, reach)
+            )
+
+        near = await hass.async_add_executor_job(served)
     except ZoneDataUnavailableError:
         return "zone_data_unavailable"
     except ValueError:

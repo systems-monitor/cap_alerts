@@ -719,21 +719,76 @@ async def test_a_radius_beyond_the_whole_earth_is_the_whole_earth(
     assert len(alerts) == len(pool)
 
 
-async def test_the_defaults_are_100_km_and_50_percent(lattice, monkeypatch):
+async def test_the_default_radius_is_none_and_the_default_hysteresis_50_percent(
+    lattice, monkeypatch
+):
+    """With no radius set the entry asks as widely as the offset needs and
+    no wider, and a tracker is held for the minimum distance, since half of
+    nothing is nothing. With a radius set and no hysteresis, half of it."""
     provider = _provider(lattice)
+    service = _NWS([])
 
-    await _poll(provider, _NWS([]), monkeypatch, options={"local_zones": True})
+    await _poll(provider, service, monkeypatch, options={"local_zones": True})
 
     assert provider.local is not None
     lock = provider.local.locks.lock_for(
+        *_HOME,
+        radius_km=0.0,
+        hysteresis_pct=50.0,
+        today=1,
+        min_hold_km=TRACKER_MIN_HOLD_KM,
+    )
+    assert lock.hold_km == TRACKER_MIN_HOLD_KM
+    assert len(provider.local.locks) == 1
+    asked = sorted(code for part in service.asked() for code in part)
+    assert asked == request_codes(lattice, *lock.centre, lock.request_radius_km(0.0))
+
+    wider = _provider(lattice)
+    await _poll(
+        wider,
+        _NWS([]),
+        monkeypatch,
+        options={"local_zones": True, "radius_km": 100.0},
+    )
+    assert wider.local is not None
+    held = wider.local.locks.lock_for(
         *_HOME,
         radius_km=100.0,
         hysteresis_pct=50.0,
         today=1,
         min_hold_km=TRACKER_MIN_HOLD_KM,
     )
-    assert lock.hold_km == 50.0
-    assert len(provider.local.locks) == 1
+    assert held.hold_km == 50.0
+
+
+async def test_with_no_radius_set_it_returns_what_applies_at_the_position_only(
+    lattice, monkeypatch
+):
+    """The default. An alert on the position's own square is delivered, and
+    one on the square beside it is not, though the reply holds both: the
+    request is made around another centre and reaches well past either. This
+    is what ``point=`` returns."""
+    pool = _everywhere()
+    service = _NWS(pool)
+    here = f"{_number(*_HOME):04d}"
+    beside = f"{_number(_HOME[0], _HOME[1] + 0.5):04d}"
+
+    alerts = await _poll(
+        _provider(lattice), service, monkeypatch, options={"local_zones": True}
+    )
+
+    assert _events(alerts) == {here}
+    asked = {code for part in service.asked() for code in part}
+    replied = {
+        a["properties"]["parameters"]["VTEC"][0].split(".")[5]
+        for a in pool
+        if set(a["properties"]["geocode"]["UGC"]) & asked
+    }
+    assert {here, beside} <= replied
+    assert _events(alerts) == {
+        where.feature["properties"]["parameters"]["VTEC"][0].split(".")[5]
+        for where in place_alerts(lattice, pool, *_HOME, 0.0)
+    }
 
 
 async def test_a_long_list_is_asked_in_parts_and_an_alert_in_two_is_returned_once(

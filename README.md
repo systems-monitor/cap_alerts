@@ -42,8 +42,8 @@ holds the field evidence behind it, one page per finding.
 
 GPS and tracker modes keep only alerts whose affected area contains the point.
 An NWS entry with [local mode](#nws-local-mode) on is the exception: it does
-not send the point, keeps every alert within a radius, and says how far each
-one is.
+not send the point, and with a radius set it also keeps every alert within
+that distance and says how far each one is.
 GeoSphere resolves the point to its municipality itself, and the alert's
 polygon is that municipality.
 The Australian feeds have no GPS mode: most of their alerts are a location
@@ -132,7 +132,7 @@ Per provider:
 | Event types | GDACS | Which hazards to track. All by default. Applied before any geometry is fetched, so narrowing it also cuts fetch cost. |
 | Minimum alert level | GDACS, AU | GDACS: `Green`, `Orange` (default) or `Red`, on GDACS's own impact scale. The entity state derives from it too: Green → `minor`, Orange → `severe`, Red → `extreme`. AU: `All` (default), `Advice`, `Watch and Act` or `Emergency Warning` on the Australian Warning System; `All` also keeps the informational tiers below the ladder (planned burns, incidents with no warning). |
 | Do not send coordinates to NWS | NWS, GPS and tracker entries | Ask NWS about the forecast zones around an offset position instead of the entry's own, and work out on this system which alerts apply. Default off. Also offered when the entry is created. See [NWS local mode](#nws-local-mode). |
-| Alert radius | NWS with local mode on | How far from the position an alert may be and still be delivered. Default 100 km (62 miles). No upper limit. |
+| Alert radius | NWS with local mode on | How far from the position an alert may be and still be delivered. Default 0: only the alerts that apply at the position, as with coordinates sent. A distance adds the alerts nearby. No upper limit. |
 | Movement before the request is recalculated | NWS with local mode on, tracker entries | How far the tracker may move, as a percentage of the radius, before the zones asked about are calculated again. Never less than 8 km (5 miles). Default 50. It does not change which alerts are delivered. |
 | Remember the offset used at each place | NWS with local mode on, tracker entries | Default on: a place visited again is asked about through the same offset position as before. Off keeps only the offset in use. |
 | Exclude marine alerts | NWS, ECCC | Drop alerts carrying a marine zone code. Default off. |
@@ -182,12 +182,12 @@ not send coordinates to NWS** on, it never does:
 2. Each poll asks NWS about every zone around the offset position, out to the
    radius plus the largest offset that could have been drawn
    (`alerts/active?zone=<codes>`, at most 300 zones per request, the codes
-   sorted). At the default radius that is one
-   request for active alerts and one for cancellations, as for any NWS entry.
-   Around 160 km it is two of each where zones are dense.
+   sorted). At the default radius that is one request for active alerts and
+   one for cancellations, as for any NWS entry. From about 100 km it can be
+   two of each where zones are dense.
 3. The replies are placed against the real position on this system. Alerts
-   beyond the radius are dropped. The rest become entities, each with its
-   distance.
+   that neither apply at the position nor lie within the radius are dropped.
+   The rest become entities, each with its distance.
 
 The offset stays as drawn while the position stays within the hold distance
 (for a tracker, the movement setting above; a fixed location never moves), and
@@ -197,7 +197,8 @@ position.
 
 What changes for the entry:
 
-- It holds every alert within the radius, not only those for the point. The
+- With the radius at 0, the default, it holds the alerts for the point, as
+  before. With a radius set it holds every alert within that distance. The
   count sensors split them (see [Entities](#entities)), and each alert carries
   `distance_km`: `0` where it applies at the position.
 - The alerts that apply at the position are meant to be exactly those
@@ -218,9 +219,10 @@ cannot be turned on.
 
 What NWS still sees: the address the requests come from, and a list of zones
 centred on the offset position. That position can be estimated from the list,
-and the entry is somewhere in a ring around it, 24 to 56 km away at the
-default radius. A wider radius asks about more zones: it costs more requests
-per poll and larger replies, and the whole country is 39 requests.
+and the entry is somewhere in a ring around it, 24 to 56 km away at any
+radius up to 160 km and farther beyond that. A wider radius asks about more
+zones: it costs more requests per poll and larger replies, and the whole
+country is 39 requests.
 
 The offsets are kept in `.storage/cap_alerts.<entry_id>.nws_locks`, with the
 positions they were drawn for. The file is readable by the Home Assistant user

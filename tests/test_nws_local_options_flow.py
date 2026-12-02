@@ -101,13 +101,13 @@ async def test_the_fields_are_offered_to_an_nws_entry_located_by_coordinates(
     assert set(_fields(form)) & _LOCAL_FIELDS == offered
 
 
-async def test_the_defaults_are_off_100_km_50_percent_and_remembering(
+async def test_the_defaults_are_off_no_radius_50_percent_and_remembering(
     hass, enable_custom_integrations
 ):
     fields = _fields(await _form(hass, _entry(hass, _TRACKER)))
 
     assert fields["local_zones"].default() is False
-    assert fields["radius"].default() == 100.0
+    assert fields["radius"].default() == 0.0  # the alerts point= would return
     assert fields["hysteresis_pct"].default() == 50.0
     assert fields["remember_locks"].default() is True
 
@@ -149,7 +149,7 @@ async def test_an_instance_in_miles_enters_miles_and_stores_kilometres(
         form["data_schema"].schema[fields["radius"]].config["unit_of_measurement"]
         == "mi"
     )
-    assert fields["radius"].default() == 62.1  # the default 100 km
+    assert fields["radius"].default() == 0.0  # the default, in any unit
 
     await _save(hass, entry, radius=100)
 
@@ -177,7 +177,7 @@ async def test_a_stored_radius_that_is_not_a_number_is_shown_as_the_default(
 
     fields = _fields(await _form(hass, entry))
 
-    assert fields["radius"].default() == 100.0
+    assert fields["radius"].default() == 0.0
     assert fields["hysteresis_pct"].default() == 50.0
 
 

@@ -91,8 +91,11 @@ CONF_GDACS_EVENT_TYPES = "gdacs_event_types"
 # NWS local mode (#316): a GPS or tracker entry asks NWS about zones around
 # an offset position and places each alert here, so the coordinates are never
 # sent. The radius is how far from the position an alert may be and still be
-# delivered; it has no upper limit. The hysteresis is how far a tracker may
-# move, as a percentage of the radius, before the request is recalculated.
+# delivered. At 0, the default, the entry holds the alerts that apply at the
+# position and no others, which is what ``point=`` returns; a distance adds
+# the alerts nearby. It has no upper limit. The hysteresis is how far a
+# tracker may move, as a percentage of the radius, before the request is
+# recalculated.
 CONF_LOCAL_ZONES = "local_zones"
 CONF_RADIUS_KM = "radius_km"
 CONF_HYSTERESIS_PCT = "hysteresis_pct"
@@ -100,7 +103,7 @@ CONF_HYSTERESIS_PCT = "hysteresis_pct"
 # by default: each record remembered is a place whose offset is not drawn
 # again. Off keeps the file and the memory used to one record.
 CONF_REMEMBER_LOCKS = "remember_locks"
-DEFAULT_RADIUS_KM = 100.0
+DEFAULT_RADIUS_KM = 0.0
 DEFAULT_HYSTERESIS_PCT = 50.0
 
 # Defaults

@@ -23,6 +23,10 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.cap_alerts.flows import nws as nws_flow
 from custom_components.cap_alerts.flows.common import ScopedEntryFlowMixin
 from custom_components.cap_alerts.providers import nws_zone_data
+from custom_components.cap_alerts.providers.nws_matching import (
+    matching_zones,
+    nearby_zones,
+)
 from custom_components.cap_alerts.providers.nws_zone_data import (
     REASON_MISSING,
     ZoneDataUnavailableError,
@@ -35,6 +39,8 @@ from tests.test_nws_matching import _lattice
 DOMAIN = "cap_alerts"
 _INSIDE = "40.25,-74.25"
 _SIGN_MISSING = "40.25,74.25"  # the same numbers, in central Asia
+_AT_THE_EDGE = "44.003,-74.25"  # 330 m north of the northernmost squares
+_OFFSHORE = "44.27,-74.25"  # 30 km north of them
 _TRACKER = "device_tracker.someone"
 
 
@@ -176,18 +182,56 @@ async def test_the_local_check_refuses_what_it_cannot_read(hass, dataset, gps):
 async def test_the_local_check_does_not_run_on_the_event_loop(
     hass, dataset, monkeypatch
 ):
-    """It looks through every zone within the radius."""
+    """It looks through the zones at the position and within the radius."""
     where: list[bool] = []
-    real = nws_flow.nearby_zones
 
-    def recording(*args: Any) -> Any:
-        where.append(threading.current_thread() is threading.main_thread())
-        return real(*args)
+    def recording(name: str) -> None:
+        real = getattr(nws_flow, name)
 
-    monkeypatch.setattr(nws_flow, "nearby_zones", recording)
+        def wrapped(*args: Any) -> Any:
+            where.append(threading.current_thread() is threading.main_thread())
+            return real(*args)
+
+        monkeypatch.setattr(nws_flow, name, wrapped)
+
+    recording("matching_zones")
+    recording("nearby_zones")
 
     assert await nws_flow._async_local_position_error(hass, _INSIDE, 100.0) is None
-    assert where == [False]
+    assert await nws_flow._async_local_position_error(hass, _OFFSHORE, 100.0) is None
+    assert len(where) >= 3 and not any(where)
+
+
+async def test_with_no_radius_the_position_has_to_be_in_a_zone(hass, dataset):
+    """The default radius is 0: the entry holds what applies at the position.
+    A position in a zone is served. So is one a few hundred metres past a
+    zone's outline, which is how far an alert is still counted as applying.
+    One 30 km out is not, until a radius reaches a zone."""
+    zones = _lattice(36.0, -80.0, 16, 24, "NY")
+    edge = tuple(float(part) for part in _AT_THE_EDGE.split(","))
+    assert matching_zones(zones, *edge) and not nearby_zones(zones, *edge, 0.0)
+
+    check = nws_flow._async_local_position_error
+    assert await check(hass, _INSIDE, 0.0) is None
+    assert await check(hass, _AT_THE_EDGE, 0.0) is None
+    assert await check(hass, _OFFSHORE, 0.0) == "point_not_served"
+    assert await check(hass, _OFFSHORE, 50.0) is None
+    assert await check(hass, _SIGN_MISSING, 0.0) == "point_not_served"
+
+
+async def test_a_new_entry_is_checked_at_the_default_radius_of_none(
+    hass, enable_custom_integrations, dataset, asked
+):
+    """The setup form has no radius field, so a position 30 km outside every
+    zone is refused there, and one just past an outline is accepted."""
+    form = await _menu(hass, "nws", "nws_gps_loc")
+    refused = await _submit(hass, form, {"gps_loc": _OFFSHORE, "local_zones": True})
+    assert refused["errors"] == {"base": "point_not_served"}
+
+    form = await _menu(hass, "nws", "nws_gps_loc")
+    made = await _submit(hass, form, {"gps_loc": _AT_THE_EDGE, "local_zones": True})
+    assert made["type"] == "create_entry"
+    assert asked == []
 
 
 # ---------------------------------------------------------------------------
